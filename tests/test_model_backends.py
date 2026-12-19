@@ -53,6 +53,22 @@ class ModelBackendTests(unittest.TestCase):
                 with self.assertRaisesRegex(MemoryError, "12.00 GiB limit"):
                     studio["_check_ram_budget"]("model load", reserve_gib=2)
 
+    def test_ram_budget_does_not_ignore_host_usage_when_cgroup_is_unlimited(self):
+        with load_studio() as studio:
+            psutil = types.ModuleType("psutil")
+            psutil.virtual_memory = lambda: types.SimpleNamespace(
+                available=5 * 1024**3,
+                total=12 * 1024**3,
+            )
+            studio["_read_cgroup_memory"] = lambda: (
+                "cgroup v2",
+                int(0.35 * 1024**3),
+                None,
+            )
+            with patch.dict(sys.modules, {"psutil": psutil}):
+                with self.assertRaisesRegex(MemoryError, "12.00 GiB limit"):
+                    studio["_check_ram_budget"]("model load", reserve_gib=6)
+
     def test_loaded_model_validation_rejects_meta_weights(self):
         with load_studio() as studio:
             component = types.SimpleNamespace(
@@ -198,6 +214,10 @@ class ModelBackendTests(unittest.TestCase):
                         device="cpu",
                         backend="mmap",
                     )
+                    calls["state_dict"] = safetensors_torch.load_file(
+                        "unet.safetensors",
+                        device="cpu",
+                    )
                     return Pipeline()
 
             torch = types.ModuleType("torch")
@@ -235,8 +255,26 @@ class ModelBackendTests(unittest.TestCase):
             modeling_utils = types.ModuleType("transformers.modeling_utils")
             safe_open_calls = []
 
+            class SafeFile:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+                def keys(self):
+                    return ["weight"]
+
+                def get_tensor(self, key):
+                    return key
+
             def original_safe_open(*args, **kwargs):
                 safe_open_calls.append(kwargs["backend"])
+                return SafeFile()
+
+            def original_load_file(*args, **kwargs):
+                calls["original_load_file_called"] = True
+                return {}
 
             modeling_utils.safe_open = original_safe_open
             safetensors = types.ModuleType("safetensors")
@@ -244,6 +282,7 @@ class ModelBackendTests(unittest.TestCase):
             safetensors_torch = types.ModuleType("safetensors.torch")
             original_torch_safe_open = original_safe_open
             safetensors_torch.safe_open = original_torch_safe_open
+            safetensors_torch.load_file = original_load_file
             safetensors.torch = safetensors_torch
             transformers = types.ModuleType("transformers")
             transformers.__path__ = []
@@ -280,9 +319,12 @@ class ModelBackendTests(unittest.TestCase):
             self.assertTrue(calls["load_options"]["use_safetensors"])
             self.assertEqual(calls["load_options"]["device_map"], "cuda")
             self.assertNotIn("max_memory", calls["load_options"])
-            self.assertEqual(safe_open_calls, ["pread", "pread"])
+            self.assertEqual(safe_open_calls, ["pread", "pread", "pread"])
+            self.assertEqual(calls["state_dict"], {"weight": "weight"})
+            self.assertNotIn("original_load_file_called", calls)
             self.assertIs(modeling_utils.safe_open, original_safe_open)
             self.assertIs(safetensors_torch.safe_open, original_torch_safe_open)
+            self.assertIs(safetensors_torch.load_file, original_load_file)
             self.assertTrue(calls["forward_chunking"])
             self.assertTrue(calls["tiling"])
             self.assertTrue(calls["slicing"])

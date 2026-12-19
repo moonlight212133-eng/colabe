@@ -84,18 +84,30 @@ def _use_safetensors_pread() -> Iterator[None]:
 
     original_modeling_safe_open = modeling_utils.safe_open
     original_torch_safe_open = safetensors_torch.safe_open
+    original_torch_load_file = safetensors_torch.load_file
 
     def safe_open_with_pread(*args: Any, **kwargs: Any) -> Any:
         kwargs["backend"] = "pread"
         return original_torch_safe_open(*args, **kwargs)
 
+    def load_file_with_pread(filename: str, device: str = "cpu") -> dict[str, Any]:
+        with original_torch_safe_open(
+            filename,
+            framework="pt",
+            device=device,
+            backend="pread",
+        ) as safe_file:
+            return {key: safe_file.get_tensor(key) for key in safe_file.keys()}
+
     modeling_utils.safe_open = safe_open_with_pread
     safetensors_torch.safe_open = safe_open_with_pread
+    safetensors_torch.load_file = load_file_with_pread
     try:
         yield
     finally:
         modeling_utils.safe_open = original_modeling_safe_open
         safetensors_torch.safe_open = original_torch_safe_open
+        safetensors_torch.load_file = original_torch_load_file
 
 
 def _read_cgroup_memory() -> tuple[str, int, int | None] | None:
@@ -135,12 +147,14 @@ def _check_ram_budget(stage: str, reserve_gib: float = 0) -> None:
     import psutil
 
     memory = psutil.virtual_memory()
-    usage_bytes = memory.total - memory.available
+    usage_bytes = max(0, memory.total - memory.available)
     limit_bytes = MAX_RAM_GIB * 1024**3
     source = "host RAM"
     cgroup_memory = _read_cgroup_memory()
     if cgroup_memory is not None:
-        source, usage_bytes, cgroup_limit = cgroup_memory
+        cgroup_name, cgroup_usage, cgroup_limit = cgroup_memory
+        usage_bytes = max(usage_bytes, cgroup_usage)
+        source = f"host RAM/{cgroup_name}"
         if cgroup_limit is not None:
             limit_bytes = min(limit_bytes, cgroup_limit)
 
