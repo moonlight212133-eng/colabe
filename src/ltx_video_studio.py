@@ -13,6 +13,12 @@ from typing import Any
 
 MODEL_ID = "Lightricks/LTX-Video"
 DEFAULT_NEGATIVE_PROMPT = "worst quality, blurry, jittery, distorted"
+OUTPUT_DIMENSIONS = {
+    "cinema": {"low": (384, 256), "balanced": (480, 320), "high": (576, 384)},
+    "wide": {"low": (512, 320), "balanced": (640, 384), "high": (768, 480)},
+    "square": {"low": (320, 320), "balanced": (448, 448), "high": (576, 576)},
+    "portrait": {"low": (256, 384), "balanced": (320, 480), "high": (384, 576)},
+}
 
 
 def _configure_logging() -> tuple[logging.Logger, Path]:
@@ -191,79 +197,368 @@ def _generate(
         LOGGER.debug("Released temporary GPU and Python memory.")
 
 
-def _save_videos_to_drive() -> None:
+def _resolve_video_timing(duration_seconds: float, fps: int) -> tuple[int, float]:
+    if duration_seconds <= 0 or fps <= 0:
+        raise ValueError("Duration and FPS must be positive.")
+    requested_frames = duration_seconds * fps
+    frame_steps = max(1, int((requested_frames - 1) / 8 + 0.5))
+    frames = 1 + 8 * frame_steps
+    return frames, frames / fps
+
+
+def _save_videos_to_drive(video_path: Path) -> None:
     from google.colab import drive
 
     LOGGER.info("Mounting Google Drive to save generated videos.")
     drive.mount("/content/drive")
     destination = Path("/content/drive/MyDrive/LTX_Videos")
     destination.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    for video_path in Path("/content").glob("video_*.mp4"):
-        shutil.copy2(video_path, destination / video_path.name)
-        copied += 1
-    LOGGER.info("Copied %s video(s) to %s.", copied, destination)
+    shutil.copy2(video_path, destination / video_path.name)
+    LOGGER.info("Saved video to %s.", destination / video_path.name)
 
 
 def launch(save_to_drive: bool = False) -> None:
     import ipywidgets as widgets
-    from IPython.display import FileLink, Video, clear_output, display
+    from IPython.display import FileLink, HTML, Video, clear_output, display
+    from PIL import Image
+    from html import escape
+    from io import BytesIO
+    from secrets import randbelow
 
     LOGGER.info("Starting LTX-Video Studio.")
-    pipeline = _load_pipeline()
-    uploader = widgets.FileUpload(
-        accept=".jpg,.jpeg,.png",
-        multiple=False,
-        description="Upload image",
+    display(
+        HTML(
+            """
+            <style>
+            .ltx-studio {
+                background: #0b1020 !important;
+                border: 1px solid #26314a !important;
+                border-radius: 20px !important;
+                box-sizing: border-box;
+                color: #e7edf8 !important;
+                font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+                margin: 12px auto !important;
+                max-width: 980px;
+                padding: 24px !important;
+            }
+            .ltx-studio .ltx-banner {
+                background: linear-gradient(125deg, #172340, #111827 65%, #172554);
+                border: 1px solid #2b3b5c;
+                border-radius: 16px;
+                margin-bottom: 18px;
+                padding: 22px 24px;
+            }
+            .ltx-studio .ltx-title {
+                color: #f8fafc;
+                font-size: 24px;
+                font-weight: 750;
+                margin: 0 0 6px;
+            }
+            .ltx-studio .ltx-subtitle,
+            .ltx-studio .ltx-hint { color: #9eacc4; font-size: 13px; }
+            .ltx-studio .ltx-section {
+                background: #111827;
+                border: 1px solid #263247;
+                border-radius: 14px;
+                margin: 10px 0;
+                padding: 16px;
+            }
+            .ltx-studio .ltx-section-title {
+                color: #eaf0fb;
+                font-size: 15px;
+                font-weight: 700;
+                margin-bottom: 3px;
+            }
+            .ltx-studio .ltx-label {
+                color: #cbd5e1;
+                font-size: 12px;
+                font-weight: 650;
+                margin: 5px 0;
+            }
+            .ltx-studio .widget-label { color: #d7dfed !important; }
+            .ltx-studio input,
+            .ltx-studio textarea,
+            .ltx-studio select {
+                background: #0c1322 !important;
+                border: 1px solid #34425c !important;
+                border-radius: 9px !important;
+                color: #e7edf8 !important;
+                padding: 8px !important;
+            }
+            .ltx-studio textarea { line-height: 1.5; }
+            .ltx-studio .widget-slider .noUi-target {
+                background: #25334b !important;
+                border-color: #34425c !important;
+            }
+            .ltx-studio .widget-slider .noUi-connect { background: #38bdf8 !important; }
+            .ltx-studio .widget-slider .noUi-handle {
+                background: #e0f2fe !important;
+                border-color: #38bdf8 !important;
+                box-shadow: none !important;
+            }
+            .ltx-studio .widget-button {
+                border-radius: 9px !important;
+                font-weight: 650 !important;
+            }
+            .ltx-studio .ltx-generate-button button {
+                background: linear-gradient(90deg, #0284c7, #2563eb) !important;
+                border: 0 !important;
+                color: white !important;
+                font-size: 15px !important;
+                min-height: 46px;
+            }
+            .ltx-studio .ltx-generate-button button:disabled { opacity: .55; }
+            .ltx-studio .ltx-timing {
+                background: #0c1322;
+                border: 1px solid #24324a;
+                border-radius: 9px;
+                color: #93c5fd;
+                padding: 10px 12px;
+            }
+            .ltx-studio .ltx-status {
+                border-radius: 9px;
+                color: #cbd5e1;
+                padding: 10px 12px;
+            }
+            .ltx-studio .ltx-status-ready { background: #052e25; color: #a7f3d0; }
+            .ltx-studio .ltx-status-error { background: #3b1119; color: #fecaca; }
+            .ltx-studio .ltx-preview {
+                border: 1px solid #34425c;
+                border-radius: 10px;
+                max-height: 260px;
+                object-fit: contain;
+            }
+            .ltx-studio .widget-accordion > .p-Accordion-header {
+                background: #111827 !important;
+                border-color: #263247 !important;
+                color: #e7edf8 !important;
+            }
+            .ltx-studio .widget-accordion .p-Accordion-child {
+                background: #111827 !important;
+                border-color: #263247 !important;
+            }
+            </style>
+            """
+        )
     )
+
+    def field(
+        label: str,
+        control: Any,
+        hint: str | None = None,
+        width: str = "100%",
+    ) -> Any:
+        children = [
+            widgets.HTML(value=f'<div class="ltx-label">{label}</div>'),
+            control,
+        ]
+        if hint:
+            children.append(widgets.HTML(value=f'<div class="ltx-hint">{hint}</div>'))
+        return widgets.VBox(
+            children,
+            layout=widgets.Layout(width=width, margin="0 0 8px 0"),
+        )
+
+    def section(title: str, *children: Any) -> Any:
+        box = widgets.VBox(
+            [widgets.HTML(value=f'<div class="ltx-section-title">{title}</div>'), *children],
+            layout=widgets.Layout(width="100%"),
+        )
+        box.add_class("ltx-section")
+        return box
+
+    uploader = widgets.FileUpload(
+        accept=".jpg,.jpeg,.png,.webp",
+        multiple=False,
+        description="اختيار صورة",
+        button_style="info",
+        layout=widgets.Layout(width="100%"),
+    )
+    preview = widgets.Image(
+        format="png",
+        layout=widgets.Layout(max_width="100%", max_height="260px"),
+    )
+    preview.add_class("ltx-preview")
+    preview_box = widgets.VBox()
+    image_bytes: bytes | None = None
+
     prompt = widgets.Textarea(
         value="The subject moves slowly and naturally, cinematic camera motion",
-        description="Prompt",
-        layout=widgets.Layout(width="650px", height="80px"),
+        placeholder="اكتب وصف الحركة والكاميرا والإضاءة...",
+        layout=widgets.Layout(width="100%", height="100px"),
     )
     negative_prompt = widgets.Textarea(
         value=DEFAULT_NEGATIVE_PROMPT,
-        description="Negative",
-        layout=widgets.Layout(width="650px", height="50px"),
+        placeholder="العناصر التي تريد تجنبها في الفيديو",
+        layout=widgets.Layout(width="100%", height="70px"),
     )
-    resolution = widgets.Dropdown(
+
+    aspect = widgets.Dropdown(
         options=[
-            ("384x256", (384, 256)),
-            ("480x320", (480, 320)),
-            ("512x320", (512, 320)),
+            ("سينمائي 3:2", "cinema"),
+            ("عريض 16:10", "wide"),
+            ("مربع 1:1", "square"),
+            ("عمودي 2:3", "portrait"),
         ],
-        value=(384, 256),
-        description="Resolution",
+        value="cinema",
+        layout=widgets.Layout(width="100%"),
     )
-    frames = widgets.Dropdown(options=[25, 33, 49], value=25, description="Frames")
-    steps = widgets.IntSlider(value=25, min=10, max=40, description="Steps")
-    seed = widgets.IntText(value=42, description="Seed")
+    quality = widgets.Dropdown(
+        options=[
+            ("اقتصادي - أسرع", "low"),
+            ("متوازن", "balanced"),
+            ("تفاصيل أعلى - أبطأ", "high"),
+        ],
+        value="low",
+        layout=widgets.Layout(width="100%"),
+    )
+    duration = widgets.FloatSlider(
+        value=1.0,
+        min=1.0,
+        max=5.0,
+        step=0.5,
+        readout_format=".1f",
+        layout=widgets.Layout(width="100%"),
+    )
+    fps = widgets.Dropdown(
+        options=[("12 FPS", 12), ("16 FPS", 16), ("24 FPS", 24)],
+        value=24,
+        layout=widgets.Layout(width="100%"),
+    )
+    timing_summary = widgets.HTML()
+    timing_summary.add_class("ltx-timing")
+
+    steps = widgets.IntSlider(
+        value=25,
+        min=10,
+        max=40,
+        step=1,
+        layout=widgets.Layout(width="100%"),
+    )
+    seed = widgets.IntText(value=42, layout=widgets.Layout(width="100%"))
+    random_seed = widgets.Button(
+        description="عشوائي",
+        tooltip="إنشاء رقم Seed جديد",
+        layout=widgets.Layout(width="100px"),
+    )
+    seed_field = field("Seed", seed)
+    seed_field.layout.flex = "1 1 auto"
+    random_seed.layout.flex = "0 0 100px"
+    seed_row = widgets.HBox(
+        [seed_field, random_seed],
+        layout=widgets.Layout(align_items="flex-end", width="100%"),
+    )
+    save_drive = widgets.Checkbox(
+        value=save_to_drive,
+        description="حفظ نسخة في Google Drive",
+        indent=False,
+        layout=widgets.Layout(width="100%"),
+    )
+    advanced = widgets.Accordion(
+        children=[
+            widgets.VBox(
+                [
+                    field("عدد خطوات التوليد", steps, "خطوات أكثر قد تحسن التفاصيل لكنها تزيد الوقت."),
+                    seed_row,
+                    field("الوصف السلبي", negative_prompt),
+                    save_drive,
+                ],
+                layout=widgets.Layout(width="100%"),
+            )
+        ],
+        layout=widgets.Layout(width="100%"),
+    )
+    advanced.set_title(0, "إعدادات متقدمة")
+    advanced.add_class("ltx-accordion")
+
     generate_button = widgets.Button(
-        description="Generate video",
-        button_style="success",
+        description="إنشاء الفيديو",
+        icon="play",
+        button_style="primary",
+        disabled=True,
+        layout=widgets.Layout(width="100%"),
+    )
+    generate_button.add_class("ltx-generate-button")
+    status = widgets.HTML(
+        value='<div class="ltx-status">جارٍ تجهيز الواجهة...</div>'
     )
     output = widgets.Output()
+
+    def update_timing(_: Any = None) -> None:
+        width, height = OUTPUT_DIMENSIONS[aspect.value][quality.value]
+        frame_count, actual_duration = _resolve_video_timing(duration.value, fps.value)
+        timing_summary.value = (
+            f'<div>الدقة: <b>{width} × {height}</b>'
+            f' &nbsp;·&nbsp; الإطارات: <b>{frame_count}</b>'
+            f' &nbsp;·&nbsp; المدة الفعلية: <b>{actual_duration:.2f} ثانية</b></div>'
+        )
+
+    def on_upload_change(change: dict[str, Any]) -> None:
+        nonlocal image_bytes
+        uploaded = change["new"]
+        if not uploaded:
+            image_bytes = None
+            preview_box.children = ()
+            return
+        item = next(iter(uploaded.values())) if isinstance(uploaded, dict) else uploaded[0]
+        content = item["content"] if isinstance(item, dict) else item.content
+        image_bytes = bytes(content)
+        try:
+            with Image.open(BytesIO(image_bytes)) as source_image:
+                thumbnail = source_image.convert("RGB")
+                thumbnail.thumbnail((520, 360))
+                preview_buffer = BytesIO()
+                thumbnail.save(preview_buffer, format="PNG")
+            preview.value = preview_buffer.getvalue()
+            preview_box.children = [
+                preview,
+                widgets.HTML(
+                    value=f'<div class="ltx-hint">تم تحميل الصورة · {len(image_bytes) / 1024:.0f} KB</div>'
+                ),
+            ]
+            LOGGER.info("Image selected and preview decoded successfully.")
+        except Exception as error:
+            image_bytes = None
+            preview_box.children = ()
+            LOGGER.exception("Could not read uploaded image.")
+            status.value = (
+                f'<div class="ltx-status ltx-status-error">'
+                f"تعذرت قراءة الصورة: {escape(str(error))}</div>"
+            )
+
+    def on_random_seed(_: Any) -> None:
+        seed.value = randbelow(2**31)
 
     def on_generate(_: Any) -> None:
         with output:
             clear_output()
+            generate_button.disabled = True
             try:
-                uploaded = uploader.value
-                if not uploaded:
-                    LOGGER.warning("Generation requested without an uploaded image.")
-                    print("Upload an image first.")
-                    return
-
-                if isinstance(uploaded, dict):
-                    item = next(iter(uploaded.values()))
-                else:
-                    item = uploaded[0]
-                content = item["content"] if isinstance(item, dict) else item.content
+                if pipeline is None:
+                    raise RuntimeError("النموذج لم يكتمل تحميله بعد.")
+                if image_bytes is None:
+                    raise ValueError("ارفع صورة صالحة أولًا.")
                 image_path = Path("/content/input_image.png")
-                image_path.write_bytes(bytes(content))
+                with Image.open(BytesIO(image_bytes)) as source_image:
+                    source_image.convert("RGB").save(image_path, format="PNG")
 
-                print("Generating video. This may take several minutes...")
-                width, height = resolution.value
+                width, height = OUTPUT_DIMENSIONS[aspect.value][quality.value]
+                frame_count, actual_duration = _resolve_video_timing(
+                    duration.value, fps.value
+                )
+                LOGGER.info(
+                    "UI request: aspect=%s, quality=%s, duration=%.1fs, frames=%s, fps=%s, steps=%s.",
+                    aspect.value,
+                    quality.value,
+                    duration.value,
+                    frame_count,
+                    fps.value,
+                    steps.value,
+                )
+                status.value = (
+                    '<div class="ltx-status">⏳ جارٍ إنشاء الفيديو، '
+                    "قد تستغرق العملية عدة دقائق...</div>"
+                )
                 video_path = _generate(
                     pipeline,
                     image_path,
@@ -271,35 +566,127 @@ def launch(save_to_drive: bool = False) -> None:
                     negative_prompt.value,
                     width,
                     height,
-                    frames.value,
+                    frame_count,
                     steps.value,
                     seed.value,
+                    fps.value,
                 )
                 clear_output()
-                display(Video(str(video_path), embed=True, width=480))
+                display(Video(str(video_path), embed=True, width=560))
                 display(FileLink(str(video_path)))
-                print(f"Video saved at {video_path}")
-                if save_to_drive:
-                    _save_videos_to_drive()
+                if save_drive.value:
+                    _save_videos_to_drive(video_path)
+                status.value = (
+                    '<div class="ltx-status ltx-status-ready">'
+                    f"اكتمل الفيديو · {actual_duration:.2f} ثانية · "
+                    f"{width} × {height}</div>"
+                )
+                LOGGER.info("UI workflow completed successfully.")
             except Exception as error:
-                LOGGER.exception("Generate button workflow failed.")
-                print(f"Error: {type(error).__name__}: {error}")
+                LOGGER.exception("UI generation workflow failed.")
+                status.value = (
+                    '<div class="ltx-status ltx-status-error">'
+                    f"{escape(type(error).__name__)}: {escape(str(error))}</div>"
+                )
+                print(f"حدث خطأ: {type(error).__name__}: {error}")
+                print(f"راجع سجل التشغيل: {LOG_PATH}")
+                display(FileLink(str(LOG_PATH)))
+            finally:
+                generate_button.disabled = pipeline is None
 
+    uploader.observe(on_upload_change, names="value")
+    random_seed.on_click(on_random_seed)
     generate_button.on_click(on_generate)
-    display(
-        widgets.VBox(
-            [
-                uploader,
-                prompt,
-                negative_prompt,
-                resolution,
-                frames,
-                steps,
-                seed,
-                generate_button,
-                output,
-            ]
+    for control in (aspect, quality, duration, fps):
+        control.observe(update_timing, names="value")
+    update_timing()
+
+    header = widgets.HTML(
+        value=(
+            '<div class="ltx-banner" dir="rtl">'
+            '<div class="ltx-title">استوديو LTX للفيديو</div>'
+            '<div class="ltx-subtitle">حوّل صورة واحدة إلى فيديو قصير '
+            "بوصف الحركة والإعدادات التي تختارها.</div></div>"
         )
     )
-    LOGGER.info("Studio ready. Log file: %s.", LOG_PATH)
+    upload_section = section(
+        "١ · الصورة",
+        widgets.HTML(
+            value='<div class="ltx-hint">ارفع صورة JPG أو PNG أو WEBP '
+            "واضحة، وستظهر معاينتها هنا.</div>"
+        ),
+        uploader,
+        preview_box,
+    )
+    prompt_section = section(
+        "٢ · وصف الحركة",
+        field(
+            "الوصف الإيجابي (Prompt)",
+            prompt,
+            "اكتب الحركة المطلوبة، حركة الكاميرا، والإضاءة. الوصف الإنجليزي غالبًا يعطي نتائج أفضل.",
+        ),
+    )
+    visual_settings = section(
+        "٣ · شكل الفيديو",
+        widgets.HBox(
+            [
+                field("اتجاه الفيديو", aspect, width="50%"),
+                field("حجم الإخراج", quality, width="50%"),
+            ],
+            layout=widgets.Layout(width="100%"),
+        ),
+        widgets.HTML(
+            value='<div class="ltx-hint">الدقات الأعلى والمدة الأطول تحتاج وقتًا وذاكرة GPU أكبر.</div>'
+        ),
+    )
+    timing_section = section(
+        "٤ · المدة ومعدل الإطارات",
+        widgets.HBox(
+            [
+                field("المدة المطلوبة بالثواني", duration, width="50%"),
+                field("معدل الإطارات", fps, width="50%"),
+            ],
+            layout=widgets.Layout(width="100%"),
+        ),
+        timing_summary,
+    )
+    advanced_section = section("خيارات إضافية", advanced)
+
+    root = widgets.VBox(
+        [
+            header,
+            upload_section,
+            prompt_section,
+            visual_settings,
+            timing_section,
+            advanced_section,
+            status,
+            generate_button,
+            output,
+            widgets.HTML(
+                value=f'<div class="ltx-hint" style="text-align:center">سجل التشغيل: {LOG_PATH}</div>'
+            ),
+        ],
+        layout=widgets.Layout(width="100%", max_width="980px"),
+    )
+    root.add_class("ltx-studio")
+    display(root)
     display(FileLink(str(LOG_PATH)))
+
+    pipeline = None
+    try:
+        LOGGER.info("Loading model; controls stay disabled until it is ready.")
+        pipeline = _load_pipeline()
+        generate_button.disabled = False
+        status.value = (
+            '<div class="ltx-status ltx-status-ready">'
+            "النموذج جاهز. ارفع صورة واضبط الإعدادات للبدء.</div>"
+        )
+    except Exception as error:
+        LOGGER.exception("Could not initialize the video model.")
+        status.value = (
+            '<div class="ltx-status ltx-status-error">'
+            f"فشل تحميل النموذج: {escape(type(error).__name__)}: "
+            f"{escape(str(error))}</div>"
+        )
+        raise
