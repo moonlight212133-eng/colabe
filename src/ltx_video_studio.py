@@ -188,7 +188,7 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
         token = _get_hf_token()
         if model_key == "svd_xt":
             LOGGER.info(
-                "Loading SVD-XT fp16 pipeline; reading safetensors weights with pread."
+                "Loading SVD-XT fp16 components directly on GPU; reading safetensors weights with pread."
             )
             with _use_safetensors_pread():
                 pipeline = StableVideoDiffusionPipeline.from_pretrained(
@@ -197,8 +197,7 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
                     variant="fp16",
                     use_safetensors=True,
                     low_cpu_mem_usage=True,
-                    device_map="balanced",
-                    max_memory={0: "12GiB"},
+                    device_map="cuda",
                     token=token,
                 )
             pipeline.reset_device_map()
