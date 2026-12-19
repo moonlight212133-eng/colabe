@@ -37,6 +37,19 @@ class ModelBackendTests(unittest.TestCase):
             self.assertFalse(studio["MODEL_OPTIONS"]["svd_xt"]["supports_prompt"])
             self.assertTrue(studio["MODEL_OPTIONS"]["ltx"]["supports_prompt"])
 
+    def test_launch_opens_studio_directly_with_default_model(self):
+        with load_studio() as studio:
+            calls = []
+            studio["launch"].__globals__["_launch_studio"] = (
+                lambda save_to_drive, model_key: calls.append(
+                    (save_to_drive, model_key)
+                )
+            )
+
+            studio["launch"](save_to_drive=True)
+
+            self.assertEqual(calls, [(True, "svd_xt")])
+
     def test_svd_loader_uses_fp16_and_cpu_offload(self):
         with load_studio() as studio:
             calls = {}

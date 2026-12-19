@@ -343,7 +343,8 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
     from io import BytesIO
     from secrets import randbelow
 
-    supports_prompt = MODEL_OPTIONS[model_key]["supports_prompt"]
+    active_model_key = model_key
+    supports_prompt = MODEL_OPTIONS[active_model_key]["supports_prompt"]
     LOGGER.info(
         "Starting video studio with model %s.",
         MODEL_OPTIONS[model_key]["model_id"],
@@ -359,41 +360,41 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
                 box-sizing: border-box;
                 color: #e7edf8 !important;
                 font-family: Inter, ui-sans-serif, system-ui, sans-serif;
-                margin: 12px auto !important;
-                max-width: 980px;
-                padding: 24px !important;
+                margin: 8px auto !important;
+                max-width: 860px;
+                padding: 16px !important;
             }
             .ltx-studio .ltx-banner {
                 background: linear-gradient(125deg, #172340, #111827 65%, #172554);
                 border: 1px solid #2b3b5c;
-                border-radius: 16px;
-                margin-bottom: 18px;
-                padding: 22px 24px;
+                border-radius: 13px;
+                margin-bottom: 12px;
+                padding: 15px 18px;
             }
             .ltx-studio .ltx-title {
                 color: #f8fafc;
-                font-size: 24px;
+                font-size: 20px;
                 font-weight: 750;
                 margin: 0 0 6px;
             }
             .ltx-studio .ltx-subtitle,
-            .ltx-studio .ltx-hint { color: #9eacc4; font-size: 13px; }
+            .ltx-studio .ltx-hint { color: #9eacc4; font-size: 11px; }
             .ltx-studio .ltx-section {
                 background: #111827;
                 border: 1px solid #263247;
-                border-radius: 14px;
-                margin: 10px 0;
-                padding: 16px;
+                border-radius: 11px;
+                margin: 7px 0;
+                padding: 12px;
             }
             .ltx-studio .ltx-section-title {
                 color: #eaf0fb;
-                font-size: 15px;
+                font-size: 13px;
                 font-weight: 700;
                 margin-bottom: 3px;
             }
             .ltx-studio .ltx-label {
                 color: #cbd5e1;
-                font-size: 12px;
+                font-size: 11px;
                 font-weight: 650;
                 margin: 5px 0;
             }
@@ -403,9 +404,10 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
             .ltx-studio select {
                 background: #0c1322 !important;
                 border: 1px solid #34425c !important;
-                border-radius: 9px !important;
+                border-radius: 7px !important;
                 color: #e7edf8 !important;
-                padding: 8px !important;
+                font-size: 12px !important;
+                padding: 6px !important;
             }
             .ltx-studio textarea { line-height: 1.5; }
             .ltx-studio .widget-slider .noUi-target {
@@ -419,15 +421,17 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
                 box-shadow: none !important;
             }
             .ltx-studio .widget-button {
-                border-radius: 9px !important;
+                border-radius: 7px !important;
+                font-size: 12px !important;
                 font-weight: 650 !important;
             }
+            .ltx-studio .widget-button .fa { font-size: 11px !important; }
             .ltx-studio .ltx-generate-button button {
                 background: linear-gradient(90deg, #0284c7, #2563eb) !important;
                 border: 0 !important;
                 color: white !important;
-                font-size: 15px !important;
-                min-height: 46px;
+                font-size: 13px !important;
+                min-height: 40px;
             }
             .ltx-studio .ltx-generate-button button:disabled { opacity: .55; }
             .ltx-studio .ltx-timing {
@@ -435,19 +439,21 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
                 border: 1px solid #24324a;
                 border-radius: 9px;
                 color: #93c5fd;
-                padding: 10px 12px;
+                font-size: 12px;
+                padding: 8px 10px;
             }
             .ltx-studio .ltx-status {
                 border-radius: 9px;
                 color: #cbd5e1;
-                padding: 10px 12px;
+                font-size: 12px;
+                padding: 8px 10px;
             }
             .ltx-studio .ltx-status-ready { background: #052e25; color: #a7f3d0; }
             .ltx-studio .ltx-status-error { background: #3b1119; color: #fecaca; }
             .ltx-studio .ltx-preview {
                 border: 1px solid #34425c;
                 border-radius: 10px;
-                max-height: 260px;
+                max-height: 220px;
                 object-fit: contain;
             }
             .ltx-studio .widget-accordion > .p-Accordion-header {
@@ -581,13 +587,39 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
         indent=False,
         layout=widgets.Layout(width="100%"),
     )
+    model_selector = widgets.Dropdown(
+        options=[(model["label"], key) for key, model in MODEL_OPTIONS.items()],
+        value=active_model_key,
+        description="النموذج",
+        layout=widgets.Layout(width="100%"),
+    )
+    model_info = widgets.HTML()
+    model_load_button = widgets.Button(
+        description="تحميل النموذج المختار",
+        button_style="info",
+        layout=widgets.Layout(width="100%"),
+    )
+    model_switch_status = widgets.HTML()
+    model_field = field(
+        "نموذج التوليد",
+        model_selector,
+        "تغيير النموذج يحمّله عند الضغط على الزر؛ قد يستغرق ذلك عدة دقائق.",
+    )
+    negative_prompt_field = field("الوصف السلبي", negative_prompt)
+    duration_field = field("المدة المطلوبة بالثواني", duration, width="50%")
+    fps_field = field("معدل الإطارات", fps, width="50%")
+    pipeline: Any | None = None
+    is_busy = False
     advanced_fields = [
+        model_field,
+        model_info,
+        model_load_button,
+        model_switch_status,
         field("عدد خطوات التوليد", steps, "خطوات أكثر قد تحسن التفاصيل لكنها تزيد الوقت."),
         seed_row,
+        negative_prompt_field,
+        save_drive,
     ]
-    if supports_prompt:
-        advanced_fields.append(field("الوصف السلبي", negative_prompt))
-    advanced_fields.append(save_drive)
     advanced = widgets.Accordion(
         children=[widgets.VBox(advanced_fields, layout=widgets.Layout(width="100%"))],
         layout=widgets.Layout(width="100%"),
@@ -597,7 +629,6 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
 
     generate_button = widgets.Button(
         description="إنشاء الفيديو",
-        icon="play",
         button_style="primary",
         disabled=True,
         layout=widgets.Layout(width="100%"),
@@ -607,6 +638,38 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
         value='<div class="ltx-status">جارٍ تجهيز الواجهة...</div>'
     )
     output = widgets.Output()
+
+    def update_model_selection(_: Any = None) -> None:
+        selected_key = model_selector.value
+        if selected_key == "svd_xt":
+            model_info.value = (
+                '<div class="ltx-hint">SVD-XT أخف للذاكرة، بدقة ثابتة '
+                "1024 × 576 و25 إطارًا، ولا يدعم Prompt.</div>"
+            )
+        else:
+            model_info.value = (
+                '<div class="ltx-hint">LTX-Video يدعم Prompt والإعدادات '
+                "المتغيرة، لكنه يحتاج ذاكرة High-RAM.</div>"
+            )
+
+        if selected_key == active_model_key and pipeline is not None:
+            model_switch_status.value = (
+                '<div class="ltx-status ltx-status-ready">هذا هو النموذج المحمّل حاليًا.</div>'
+            )
+            model_load_button.description = "النموذج الحالي محمّل"
+            model_load_button.disabled = True
+        elif selected_key == active_model_key:
+            model_switch_status.value = (
+                '<div class="ltx-status">لم يكتمل تحميل هذا النموذج؛ يمكنك إعادة المحاولة.</div>'
+            )
+            model_load_button.description = "إعادة تحميل النموذج"
+            model_load_button.disabled = is_busy
+        else:
+            model_switch_status.value = (
+                '<div class="ltx-status">سيتم استبدال النموذج الحالي بعد التحميل.</div>'
+            )
+            model_load_button.description = "تطبيق وتحميل النموذج"
+            model_load_button.disabled = is_busy
 
     def update_timing(_: Any = None) -> None:
         if supports_prompt:
@@ -661,6 +724,12 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
         seed.value = randbelow(2**31)
 
     def on_generate(_: Any) -> None:
+        nonlocal is_busy
+        if is_busy:
+            return
+        is_busy = True
+        model_selector.disabled = True
+        model_load_button.disabled = True
         with output:
             clear_output()
             generate_button.disabled = True
@@ -684,7 +753,7 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
                     actual_duration = frame_count / fps.value
                 LOGGER.info(
                     "UI request: model=%s, aspect=%s, quality=%s, duration=%.1fs, frames=%s, fps=%s, steps=%s.",
-                    model_key,
+                    active_model_key,
                     aspect.value,
                     quality.value,
                     duration.value,
@@ -707,7 +776,7 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
                     steps.value,
                     seed.value,
                     fps.value,
-                    model_key=model_key,
+                    model_key=active_model_key,
                 )
                 clear_output()
                 display(Video(str(video_path), embed=True, width=560))
@@ -730,7 +799,10 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
                 print(f"راجع سجل التشغيل: {LOG_PATH}")
                 display(FileLink(str(LOG_PATH)))
             finally:
+                is_busy = False
+                model_selector.disabled = False
                 generate_button.disabled = pipeline is None
+                update_model_selection()
 
     uploader.observe(on_upload_change, names="value")
     random_seed.on_click(on_random_seed)
@@ -739,15 +811,11 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
         control.observe(update_timing, names="value")
     update_timing()
 
-    if supports_prompt:
-        subtitle = "حوّل صورة إلى فيديو مع وصف الحركة والإعدادات التي تختارها."
-    else:
-        subtitle = "SVD-XT يحوّل الصورة إلى 25 إطارًا ولا يستخدم وصفًا نصيًا."
     header = widgets.HTML(
         value=(
             '<div class="ltx-banner" dir="rtl">'
             '<div class="ltx-title">استوديو تحويل الصور إلى فيديو</div>'
-            f'<div class="ltx-subtitle">{subtitle}</div></div>'
+            '<div class="ltx-subtitle"></div></div>'
         )
     )
     upload_section = section(
@@ -759,60 +827,174 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
         uploader,
         preview_box,
     )
-    if supports_prompt:
-        prompt_section = section(
-            "٢ · وصف الحركة",
-            field(
-                "الوصف الإيجابي (Prompt)",
-                prompt,
-                "اكتب الحركة المطلوبة، حركة الكاميرا، والإضاءة. الوصف الإنجليزي غالبًا يعطي نتائج أفضل.",
-            ),
-        )
-        visual_settings = section(
-            "٣ · شكل الفيديو",
-            widgets.HBox(
-                [
-                    field("اتجاه الفيديو", aspect, width="50%"),
-                    field("حجم الإخراج", quality, width="50%"),
-                ],
-                layout=widgets.Layout(width="100%"),
-            ),
-            widgets.HTML(
-                value='<div class="ltx-hint">الدقات الأعلى والمدة الأطول تحتاج وقتًا وذاكرة GPU أكبر.</div>'
-            ),
-        )
-        timing_controls = [
-            field("المدة المطلوبة بالثواني", duration, width="50%"),
-            field("معدل الإطارات", fps, width="50%"),
-        ]
-    else:
-        prompt_section = section(
-            "٢ · التحكم بالحركة",
-            widgets.HTML(
-                value='<div class="ltx-hint">هذا النموذج لا يدعم Prompt؛ '
-                "يعتمد على الصورة المدخلة ويولّد 25 إطارًا بدقة 1024 × 576.</div>"
-            ),
-        )
-        visual_settings = section(
-            "٣ · دقة الإخراج",
-            widgets.HTML(
-                value='<div class="ltx-hint">SVD-XT يستخدم دقة ثابتة 1024 × 576.</div>'
-            ),
-        )
-        timing_controls = [field("معدل الإطارات", fps, width="100%")]
+    prompt_section = section(
+        "٢ · وصف الحركة",
+        field(
+            "الوصف الإيجابي (Prompt)",
+            prompt,
+            "اكتب الحركة المطلوبة والكاميرا والإضاءة؛ الوصف الإنجليزي غالبًا يعطي نتائج أفضل.",
+        ),
+    )
+    svd_motion_section = section(
+        "٢ · التحكم بالحركة",
+        widgets.HTML(
+            value='<div class="ltx-hint">SVD-XT لا يدعم Prompt؛ يعتمد على الصورة '
+            "ويولّد 25 إطارًا بدقة 1024 × 576.</div>"
+        ),
+    )
+    ltx_visual_settings = section(
+        "٣ · شكل الفيديو",
+        widgets.HBox(
+            [
+                field("اتجاه الفيديو", aspect, width="50%"),
+                field("حجم الإخراج", quality, width="50%"),
+            ],
+            layout=widgets.Layout(width="100%"),
+        ),
+        widgets.HTML(
+            value='<div class="ltx-hint">الدقات الأعلى والمدة الأطول تحتاج وقتًا وذاكرة GPU أكبر.</div>'
+        ),
+    )
+    svd_visual_settings = section(
+        "٣ · دقة الإخراج",
+        widgets.HTML(
+            value='<div class="ltx-hint">SVD-XT يستخدم دقة ثابتة 1024 × 576.</div>'
+        ),
+    )
     timing_section = section(
         "٤ · المدة ومعدل الإطارات",
-        widgets.HBox(timing_controls, layout=widgets.Layout(width="100%")),
+        widgets.HBox(
+            [duration_field, fps_field],
+            layout=widgets.Layout(width="100%"),
+        ),
         timing_summary,
     )
     advanced_section = section("خيارات إضافية", advanced)
+
+    def update_model_layout() -> None:
+        is_ltx = supports_prompt
+        prompt_section.layout.display = "flex" if is_ltx else "none"
+        svd_motion_section.layout.display = "none" if is_ltx else "flex"
+        ltx_visual_settings.layout.display = "flex" if is_ltx else "none"
+        svd_visual_settings.layout.display = "none" if is_ltx else "flex"
+        duration_field.layout.display = "flex" if is_ltx else "none"
+        duration.disabled = not is_ltx
+        fps_field.layout.width = "50%" if is_ltx else "100%"
+        negative_prompt_field.layout.display = "flex" if is_ltx else "none"
+        header.value = (
+            '<div class="ltx-banner" dir="rtl">'
+            '<div class="ltx-title">استوديو تحويل الصور إلى فيديو</div>'
+            '<div class="ltx-subtitle">'
+            + (
+                "حوّل صورة إلى فيديو مع وصف الحركة والإعدادات التي تختارها."
+                if is_ltx
+                else "SVD-XT يحوّل الصورة إلى 25 إطارًا دون وصف نصي."
+            )
+            + "</div></div>"
+        )
+
+        fps_options = (
+            [("12 FPS", 12), ("16 FPS", 16), ("24 FPS", 24)]
+            if is_ltx
+            else [
+                ("7 FPS - مناسب لـ SVD-XT", 7),
+                ("12 FPS", 12),
+                ("16 FPS", 16),
+                ("24 FPS", 24),
+            ]
+        )
+        fps.options = fps_options
+        allowed_fps = [option[1] for option in fps_options]
+        if fps.value not in allowed_fps:
+            fps.value = 24 if is_ltx else 7
+        update_timing()
+
+    def load_model(selected_key: str, raise_on_failure: bool = False) -> bool:
+        nonlocal active_model_key, supports_prompt, pipeline, is_busy
+        if is_busy:
+            return False
+        if selected_key == active_model_key and pipeline is not None:
+            update_model_selection()
+            return True
+
+        is_busy = True
+        model_selector.disabled = True
+        model_load_button.disabled = True
+        generate_button.disabled = True
+        status.value = (
+            '<div class="ltx-status">جارٍ تحميل النموذج؛ قد يستغرق ذلك عدة دقائق...</div>'
+        )
+        model_switch_status.value = (
+            '<div class="ltx-status">جارٍ تجهيز النموذج المحدد...</div>'
+        )
+        try:
+            if pipeline is not None:
+                previous_pipeline = pipeline
+                pipeline = None
+                previous_pipeline.remove_all_hooks()
+                del previous_pipeline
+                gc.collect()
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            active_model_key = selected_key
+            supports_prompt = MODEL_OPTIONS[active_model_key]["supports_prompt"]
+            update_model_layout()
+            LOGGER.info(
+                "Loading selected model from settings: %s.",
+                MODEL_OPTIONS[active_model_key]["model_id"],
+            )
+            pipeline = _load_pipeline(active_model_key)
+            status.value = (
+                '<div class="ltx-status ltx-status-ready">'
+                "النموذج جاهز. ارفع صورة واضبط الإعدادات للبدء.</div>"
+            )
+            model_switch_status.value = (
+                '<div class="ltx-status ltx-status-ready">تم تحميل النموذج بنجاح.</div>'
+            )
+        except Exception as error:
+            pipeline = None
+            LOGGER.exception("Could not load selected model: %s.", selected_key)
+            error_message = (
+                f"{escape(type(error).__name__)}: {escape(str(error))}"
+            )
+            status.value = (
+                '<div class="ltx-status ltx-status-error">'
+                f"فشل تحميل النموذج: {error_message}</div>"
+            )
+            model_switch_status.value = (
+                '<div class="ltx-status ltx-status-error">'
+                f"تعذر تحميل النموذج: {error_message}</div>"
+            )
+            print(f"راجع سجل التشغيل: {LOG_PATH}")
+            display(FileLink(str(LOG_PATH)))
+            if raise_on_failure:
+                raise
+        finally:
+            is_busy = False
+            model_selector.disabled = False
+            generate_button.disabled = pipeline is None
+            update_model_selection()
+        return pipeline is not None
+
+    def on_load_model(_: Any) -> None:
+        load_model(model_selector.value)
+
+    model_selector.observe(update_model_selection, names="value")
+    model_load_button.on_click(on_load_model)
+    update_model_selection()
+    update_model_layout()
 
     root = widgets.VBox(
         [
             header,
             upload_section,
             prompt_section,
-            visual_settings,
+            svd_motion_section,
+            ltx_visual_settings,
+            svd_visual_settings,
             timing_section,
             advanced_section,
             status,
@@ -822,122 +1004,15 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
                 value=f'<div class="ltx-hint" style="text-align:center">سجل التشغيل: {LOG_PATH}</div>'
             ),
         ],
-        layout=widgets.Layout(width="100%", max_width="980px"),
+        layout=widgets.Layout(width="100%", max_width="860px"),
     )
     root.add_class("ltx-studio")
     display(root)
     display(FileLink(str(LOG_PATH)))
 
-    pipeline = None
-    try:
-        LOGGER.info("Loading model; controls stay disabled until it is ready.")
-        pipeline = _load_pipeline(model_key)
-        generate_button.disabled = False
-        status.value = (
-            '<div class="ltx-status ltx-status-ready">'
-            "النموذج جاهز. ارفع صورة واضبط الإعدادات للبدء.</div>"
-        )
-    except Exception as error:
-        LOGGER.exception("Could not initialize the video model.")
-        status.value = (
-            '<div class="ltx-status ltx-status-error">'
-            f"فشل تحميل النموذج: {escape(type(error).__name__)}: "
-            f"{escape(str(error))}</div>"
-        )
-        raise
+    load_model(active_model_key, raise_on_failure=True)
 
 
 def launch(save_to_drive: bool = False) -> None:
-    import ipywidgets as widgets
-    from IPython.display import FileLink, HTML, clear_output, display
-
-    LOGGER.info("Displaying model selector; default model is %s.", DEFAULT_MODEL_KEY)
-    model_selector = widgets.Dropdown(
-        options=[(model["label"], key) for key, model in MODEL_OPTIONS.items()],
-        value=DEFAULT_MODEL_KEY,
-        description="النموذج",
-        layout=widgets.Layout(width="100%"),
-    )
-    model_info = widgets.HTML()
-    load_status = widgets.HTML(
-        value='<div class="ltx-status">اختر النموذج ثم اضغط تحميل.</div>'
-    )
-    load_button = widgets.Button(
-        description="تحميل النموذج وفتح الاستوديو",
-        icon="download",
-        button_style="primary",
-        layout=widgets.Layout(width="100%"),
-    )
-    studio_output = widgets.Output()
-
-    def update_model_info(_: Any = None) -> None:
-        if model_selector.value == "svd_xt":
-            model_info.value = (
-                '<div class="ltx-hint">الافتراضي: SVD-XT أخف للذاكرة، '
-                "بدقة 1024 × 576 و25 إطارًا. لا يدعم وصف الحركة النصي.</div>"
-            )
-        else:
-            model_info.value = (
-                '<div class="ltx-hint">LTX-Video يدعم وصف الحركة، '
-                "لكنه يحتاج ذاكرة High-RAM لتحميل T5.</div>"
-            )
-
-    def on_load_model(_: Any) -> None:
-        model_key = model_selector.value
-        load_button.disabled = True
-        model_selector.disabled = True
-        loaded = False
-        load_status.value = (
-            '<div class="ltx-status">جارٍ تحميل النموذج، قد يستغرق ذلك عدة دقائق...</div>'
-        )
-        with studio_output:
-            clear_output(wait=True)
-            try:
-                _launch_studio(save_to_drive, model_key)
-                loaded = True
-                load_status.value = (
-                    '<div class="ltx-status ltx-status-ready">'
-                    "تم تحميل النموذج. استخدم زر إنشاء الفيديو داخل الاستوديو.</div>"
-                )
-            except Exception as error:
-                LOGGER.exception("Selected model startup failed: %s.", model_key)
-                load_status.value = (
-                    '<div class="ltx-status ltx-status-error">'
-                    f"فشل تحميل النموذج: {type(error).__name__}: {error}</div>"
-                )
-                print(f"راجع سجل التشغيل: {LOG_PATH}")
-                display(FileLink(str(LOG_PATH)))
-            finally:
-                load_button.disabled = loaded
-                model_selector.disabled = loaded
-
-    model_selector.observe(update_model_info, names="value")
-    load_button.on_click(on_load_model)
-    update_model_info()
-
-    display(
-        HTML(
-            "<style>.ltx-model-picker{background:#0b1020;border:1px solid #26314a;"
-            "border-radius:16px;color:#e7edf8;margin:12px auto;max-width:980px;"
-            "padding:20px}.ltx-model-picker .widget-label{color:#d7dfed!important}"
-            ".ltx-model-picker select{background:#0c1322!important;color:#e7edf8!important}"
-            ".ltx-model-picker .ltx-hint{color:#9eacc4;font-size:13px}"
-            "</style>"
-        )
-    )
-    model_picker = widgets.VBox(
-        [
-            widgets.HTML(
-                '<div style="font-size:22px;font-weight:700">استوديو تحويل الصور إلى فيديو</div>'
-                '<div class="ltx-hint">اختر النموذج المناسب لذاكرتك واحتياجك.</div>'
-            ),
-            model_selector,
-            model_info,
-            load_status,
-            load_button,
-            studio_output,
-        ],
-        layout=widgets.Layout(width="100%", max_width="980px"),
-    )
-    model_picker.add_class("ltx-model-picker")
-    display(model_picker)
+    LOGGER.info("Opening studio directly with default model %s.", DEFAULT_MODEL_KEY)
+    _launch_studio(save_to_drive, DEFAULT_MODEL_KEY)
