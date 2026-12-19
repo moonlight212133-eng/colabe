@@ -94,6 +94,45 @@ class ModelBackendTests(unittest.TestCase):
                         reserve_gib=reserve,
                     )
 
+    def test_ltx_text_encoder_memory_limits_keep_gpu_headroom(self):
+        with load_studio() as studio:
+            torch = types.SimpleNamespace(
+                cuda=types.SimpleNamespace(
+                    mem_get_info=lambda: (
+                        int(14.46 * 1024**3),
+                        int(14.56 * 1024**3),
+                    )
+                )
+            )
+
+            self.assertEqual(
+                studio["_ltx_text_encoder_max_memory"](torch),
+                {0: "6GiB", "cpu": "4GiB"},
+            )
+
+            torch.cuda.mem_get_info = lambda: (
+                int(2.5 * 1024**3),
+                int(14.56 * 1024**3),
+            )
+            with self.assertRaisesRegex(MemoryError, "at least 3 GiB"):
+                studio["_ltx_text_encoder_max_memory"](torch)
+
+    def test_ltx_cuda_allocator_is_capped_and_reset_for_svd(self):
+        with load_studio() as studio:
+            calls = []
+            torch = types.SimpleNamespace(
+                cuda=types.SimpleNamespace(
+                    set_per_process_memory_fraction=lambda fraction, device: (
+                        calls.append((fraction, device))
+                    )
+                )
+            )
+
+            studio["_configure_cuda_memory_fraction"](torch, "ltx_2b_distilled")
+            studio["_configure_cuda_memory_fraction"](torch, "svd_xt")
+
+            self.assertEqual(calls, [(0.88, 0), (1.0, 0)])
+
     def test_loaded_model_validation_rejects_meta_weights(self):
         with load_studio() as studio:
             component = types.SimpleNamespace(
@@ -234,6 +273,13 @@ class ModelBackendTests(unittest.TestCase):
                 float16 = "fp16"
                 nn = types.SimpleNamespace(Module=FakeTorchModule)
                 device = FakeDevice
+                cuda = types.SimpleNamespace(
+                    mem_get_info=lambda: (
+                        int(14.46 * 1024**3),
+                        int(14.56 * 1024**3),
+                    ),
+                    empty_cache=lambda: None,
+                )
 
             torch = FakeTorch()
 
@@ -285,6 +331,12 @@ class ModelBackendTests(unittest.TestCase):
                 def remove_all_hooks(self):
                     calls["hooks_removed"] = True
 
+                def enable_model_cpu_offload(self):
+                    calls["cpu_offload"] = (
+                        self.model_cpu_offload_seq,
+                        self._exclude_from_cpu_offload,
+                    )
+
             class MultiScalePipeline:
                 def __init__(self, video_pipeline, latent_upsampler):
                     self.video_pipeline = video_pipeline
@@ -299,6 +351,13 @@ class ModelBackendTests(unittest.TestCase):
             studio["_load_ltx_2b_distilled_pipeline"].__globals__[
                 "_use_safetensors_pread"
             ] = contextlib.nullcontext
+            loader_globals = studio["_load_ltx_2b_distilled_pipeline"].__globals__
+            loader_globals["_check_ram_budget"] = (
+                lambda stage, reserve_gib=0: calls.setdefault(
+                    "ram_checks", []
+                ).append((stage, reserve_gib))
+            )
+            loader_globals["_log_memory_usage"] = lambda *_args: None
 
             with patch.dict(sys.modules, modules):
                 pipeline = studio["_load_ltx_2b_distilled_pipeline"](
@@ -316,9 +375,17 @@ class ModelBackendTests(unittest.TestCase):
             )
             self.assertEqual(
                 calls["text_encoder"][1]["device_map"],
-                {"": "cuda:0"},
+                "auto",
+            )
+            self.assertEqual(
+                calls["text_encoder"][1]["max_memory"],
+                {0: "6GiB", "cpu": "4GiB"},
             )
             self.assertTrue(calls["quantization_config"]["load_in_4bit"])
+            self.assertEqual(
+                calls["cpu_offload"],
+                ("transformer", ["text_encoder", "vae"]),
+            )
             self.assertEqual(
                 calls["pipeline_components"]["allowed_inference_steps"],
                 [1.0, 0.5],
@@ -329,8 +396,20 @@ class ModelBackendTests(unittest.TestCase):
                 ).__class__.__name__,
                 "ResidentQuantizedTextEncoder",
             )
-            with self.assertRaisesRegex(RuntimeError, "must remain on its load device"):
-                pipeline.pipeline.video_pipeline.text_encoder.to(FakeDevice("cpu"))
+            self.assertIs(
+                pipeline.pipeline.video_pipeline.text_encoder.to(
+                    FakeDevice("cpu")
+                ),
+                pipeline.pipeline.video_pipeline.text_encoder,
+            )
+            self.assertIs(
+                pipeline.pipeline.video_pipeline.text_encoder.cpu(),
+                pipeline.pipeline.video_pipeline.text_encoder,
+            )
+            self.assertIn(
+                ("after LTX text encoder loading", 5),
+                calls["ram_checks"],
+            )
             pipeline.remove_all_hooks()
             self.assertTrue(calls["hooks_removed"])
 
@@ -450,6 +529,7 @@ class ModelBackendTests(unittest.TestCase):
                 calls["pipeline_kwargs"]["skip_layer_strategy"],
                 "attention_values",
             )
+            self.assertTrue(calls["pipeline_kwargs"]["offload_to_cpu"])
 
     @unittest.skipUnless(UI_DEPENDENCIES_AVAILABLE, "UI dependencies are unavailable")
     def test_studio_preloads_image_and_switches_model_from_settings(self):
@@ -579,6 +659,7 @@ class ModelBackendTests(unittest.TestCase):
                 memory_reserved=lambda: 0,
                 max_memory_allocated=lambda: 0,
                 max_memory_reserved=lambda: 0,
+                set_per_process_memory_fraction=lambda *_args, **_kwargs: None,
                 reset_peak_memory_stats=lambda: None,
                 empty_cache=lambda: None,
             )

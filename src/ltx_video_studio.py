@@ -29,7 +29,7 @@ MODEL_OPTIONS = {
     },
 }
 DEFAULT_MODEL_KEY = "ltx_2b_distilled"
-MAX_RAM_GIB = 12
+MAX_RAM_GIB = 12  # Preventive application budget; not an OS-enforced hard cap.
 MODEL_RAM_RESERVE_GIB = {"svd_xt": 6, "ltx_2b_distilled": 9}
 INFERENCE_RAM_RESERVE_GIB = 1
 SVD_WIDTH = 1024
@@ -99,74 +99,17 @@ def _get_hf_token() -> str | None:
 
 @contextmanager
 def _use_safetensors_pread() -> Iterator[None]:
-    import safetensors
-    import safetensors.torch as safetensors_torch
-    import transformers.modeling_utils as transformers_modeling_utils
-    import diffusers.models.model_loading_utils as diffusers_model_loading_utils
-    import diffusers.models.modeling_utils as diffusers_modeling_utils
+    """
+    Keep safetensors loading on its standard safe_open/from_pretrained path.
 
-    original_safe_open = safetensors.safe_open
-    original_modeling_safe_open = transformers_modeling_utils.safe_open
-    original_torch_safe_open = safetensors_torch.safe_open
-    original_torch_load_file = safetensors_torch.load_file
-    original_diffusers_load_state_dict = diffusers_modeling_utils.load_state_dict
-    original_loading_utils_load_state_dict = (
-        diffusers_model_loading_utils.load_state_dict
-    )
-
-    def safe_open_with_pread(*args: Any, **kwargs: Any) -> Any:
-        kwargs["backend"] = "pread"
-        return original_torch_safe_open(*args, **kwargs)
-
-    def load_file_with_pread(filename: str, device: Any = "cpu") -> dict[str, Any]:
-        with original_torch_safe_open(
-            filename,
-            framework="pt",
-            device=device,
-            backend="pread",
-        ) as safe_file:
-            return {key: safe_file.get_tensor(key) for key in safe_file.keys()}
-
-    def load_state_dict_with_pread(
-        checkpoint_file: Any,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Any:
-        if (
-            isinstance(checkpoint_file, (str, os.PathLike))
-            and Path(checkpoint_file).suffix == ".safetensors"
-        ):
-            device = kwargs.get(
-                "map_location",
-                args[1] if len(args) > 1 else "cpu",
-            )
-            return load_file_with_pread(os.fspath(checkpoint_file), device)
-        return original_diffusers_load_state_dict(
-            checkpoint_file,
-            *args,
-            **kwargs,
-        )
-
-    safetensors.safe_open = safe_open_with_pread
-    transformers_modeling_utils.safe_open = safe_open_with_pread
-    safetensors_torch.safe_open = safe_open_with_pread
-    safetensors_torch.load_file = load_file_with_pread
-    diffusers_model_loading_utils.load_state_dict = load_state_dict_with_pread
-    diffusers_modeling_utils.load_state_dict = load_state_dict_with_pread
+    Older code globally monkey-patched safetensors and Diffusers loaders and
+    built a full Python dictionary for each checkpoint. That can create large
+    host-RAM peaks and affects unrelated model-loading code in the same kernel.
+    """
     LOGGER.info(
-        "Using pread for safetensors and bypassing Diffusers' whole-file error fallback."
+        "Using the standard safetensors loader (no global loader monkey-patching)."
     )
-    try:
-        yield
-    finally:
-        safetensors.safe_open = original_safe_open
-        transformers_modeling_utils.safe_open = original_modeling_safe_open
-        safetensors_torch.safe_open = original_torch_safe_open
-        safetensors_torch.load_file = original_torch_load_file
-        diffusers_model_loading_utils.load_state_dict = (
-            original_loading_utils_load_state_dict
-        )
-        diffusers_modeling_utils.load_state_dict = original_diffusers_load_state_dict
+    yield
 
 
 def _read_cgroup_memory() -> tuple[str, int, int | None] | None:
@@ -341,8 +284,27 @@ def _validate_loaded_components(
 
 class _LTX2BDistilledPipeline:
     def __init__(self, pipeline: Any, device: Any) -> None:
+        import torch
+
         self.pipeline = pipeline
         self.device = device
+        original_upsample = pipeline._upsample_latents
+
+        def upsample_with_temporary_gpu(upsampler: Any, latents: Any) -> Any:
+            LOGGER.info("Moving the spatial upscaler to GPU for the latent upscaling stage.")
+            upsampler.to(device)
+            try:
+                return original_upsample(upsampler, latents)
+            finally:
+                upsampler.to("cpu")
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                LOGGER.info("Spatial upscaler returned to CPU after latent upscaling.")
+
+        # LTXMultiScalePipeline calls this method with (upsampler, latents).
+        # Assigning it on the instance keeps the original pipeline API intact.
+        pipeline._upsample_latents = upsample_with_temporary_gpu
 
     def remove_all_hooks(self) -> None:
         self.pipeline.video_pipeline.remove_all_hooks()
@@ -361,6 +323,7 @@ class _LTX2BDistilledPipeline:
         frame_rate: int,
     ) -> Any:
         import numpy as np
+        import torch
         import torch.nn.functional as functional
         from PIL import Image
         from ltx_video.inference import (
@@ -392,6 +355,25 @@ class _LTX2BDistilledPipeline:
                 conditioning_strength=1.0,
             )
         ]
+
+        # Encode the prompt once. The distilled recipe uses guidance_scale=1,
+        # so the negative branch is not used; provide zero negative embeddings
+        # rather than spending another T5 pass on an empty negative prompt.
+        video_pipeline = self.pipeline.video_pipeline
+        (
+            prompt_embeds,
+            prompt_attention_mask,
+            _,
+            _,
+        ) = video_pipeline.encode_prompt(
+            prompt,
+            do_classifier_free_guidance=False,
+            device=self.device,
+            text_encoder_max_tokens=256,
+        )
+        negative_prompt_embeds = torch.zeros_like(prompt_embeds)
+        negative_prompt_attention_mask = torch.zeros_like(prompt_attention_mask)
+
         result = self.pipeline(
             downscale_factor=0.6666666,
             decode_timestep=0.05,
@@ -407,17 +389,22 @@ class _LTX2BDistilledPipeline:
             width=padded_width,
             num_frames=padded_frames,
             frame_rate=frame_rate,
-            prompt=prompt,
-            prompt_attention_mask=None,
-            negative_prompt=negative_prompt,
-            negative_prompt_attention_mask=None,
+            prompt=None,
+            prompt_embeds=prompt_embeds,
+            prompt_attention_mask=prompt_attention_mask,
+            negative_prompt=None,
+            negative_prompt_embeds=negative_prompt_embeds,
+            negative_prompt_attention_mask=negative_prompt_attention_mask,
             media_items=None,
             conditioning_items=conditioning_items,
             is_video=True,
             vae_per_channel_normalize=True,
             image_cond_noise_scale=0.15,
             mixed_precision=False,
-            offload_to_cpu=False,
+            # Upstream LTX implementation moves the FP16 transformer back
+            # to CPU after each denoising pass. The quantized text encoder's
+            # wrapper deliberately keeps that one component on CUDA.
+            offload_to_cpu=True,
             device=self.device,
             enhance_prompt=False,
         ).images
@@ -530,13 +517,23 @@ def _load_ltx_2b_distilled_pipeline(
                 destination = kwargs.get("device")
                 if destination is None and args:
                     destination = args[0]
-                if (
-                    destination is not None
-                    and torch.device(destination).type != device.type
-                ):
-                    raise RuntimeError(
-                        "The quantized LTX text encoder must remain on its load device."
-                    )
+                if destination is not None:
+                    destination_type = torch.device(destination).type
+                    if destination_type == "cpu":
+                        # bitsandbytes 4-bit modules are intentionally kept on
+                        # their CUDA load device. The LTX pipeline's
+                        # offload_to_cpu flag still offloads its FP16
+                        # transformer after each denoising pass.
+                        return self
+                    if destination_type != device.type:
+                        raise RuntimeError(
+                            "The quantized LTX text encoder must remain on CUDA."
+                        )
+                return self
+
+            def cpu(self) -> Any:
+                # nn.Module.cpu() uses _apply() directly rather than calling
+                # the overridden .to(); override it to keep 4-bit weights on CUDA.
                 return self
 
             def __getattr__(self, name: str) -> Any:
@@ -546,6 +543,9 @@ def _load_ltx_2b_distilled_pipeline(
                     model = super().__getattr__("model")
                     return getattr(model, name)
 
+        text_encoder.eval()
+        vae.eval()
+        transformer.eval()
         text_encoder = ResidentQuantizedTextEncoder(text_encoder)
         video_pipeline = LTXVideoPipeline(
             transformer=transformer,
@@ -564,7 +564,8 @@ def _load_ltx_2b_distilled_pipeline(
             upscaler_path,
             torch_dtype=torch.float16,
             low_cpu_mem_usage=True,
-        ).to(device)
+        )
+        latent_upsampler.eval()
         pipeline = LTXMultiScalePipeline(
             video_pipeline,
             latent_upsampler=latent_upsampler,
@@ -631,40 +632,39 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
     LOGGER.info("Transformers TensorFlow integration disabled; this studio uses PyTorch.")
     torch_was_imported = "torch" in sys.modules
     try:
-        if model_key == "svd_xt":
-            allocator_variable = (
-                "PYTORCH_ALLOC_CONF"
-                if "PYTORCH_ALLOC_CONF" in os.environ
-                else "PYTORCH_CUDA_ALLOC_CONF"
+        allocator_variable = (
+            "PYTORCH_ALLOC_CONF"
+            if "PYTORCH_ALLOC_CONF" in os.environ
+            else "PYTORCH_CUDA_ALLOC_CONF"
+        )
+        allocator_options = [
+            option.strip()
+            for option in os.environ.get(allocator_variable, "").split(",")
+            if option.strip()
+        ]
+        expandable_option = next(
+            (
+                index
+                for index, option in enumerate(allocator_options)
+                if option.split(":", 1)[0].strip() == "expandable_segments"
+            ),
+            None,
+        )
+        if expandable_option is None:
+            allocator_options.append("expandable_segments:True")
+        else:
+            allocator_options[expandable_option] = "expandable_segments:True"
+        os.environ[allocator_variable] = ",".join(allocator_options)
+        LOGGER.info(
+            "CUDA allocator configuration: %s=%s.",
+            allocator_variable,
+            os.environ[allocator_variable],
+        )
+        if torch_was_imported:
+            LOGGER.warning(
+                "PyTorch was already imported before allocator configuration; "
+                "restart the runtime for this setting to take effect."
             )
-            allocator_options = [
-                option.strip()
-                for option in os.environ.get(allocator_variable, "").split(",")
-                if option.strip()
-            ]
-            expandable_option = next(
-                (
-                    index
-                    for index, option in enumerate(allocator_options)
-                    if option.split(":", 1)[0].strip() == "expandable_segments"
-                ),
-                None,
-            )
-            if expandable_option is None:
-                allocator_options.append("expandable_segments:True")
-            else:
-                allocator_options[expandable_option] = "expandable_segments:True"
-            os.environ[allocator_variable] = ",".join(allocator_options)
-            LOGGER.info(
-                "CUDA allocator configuration: %s=%s.",
-                allocator_variable,
-                os.environ[allocator_variable],
-            )
-            if torch_was_imported:
-                LOGGER.warning(
-                    "PyTorch was already imported before allocator configuration; "
-                    "restart the runtime for this setting to take effect."
-                )
         import torch
         if model_key == "svd_xt":
             from diffusers import StableVideoDiffusionPipeline
@@ -711,7 +711,7 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
             stage_name = "downloading and loading SVD-XT fp16 weights on CUDA"
             stage_started = time.perf_counter()
             LOGGER.info(
-                "Model stage started: %s (device_map=cuda, safetensors backend=pread).",
+                "Model stage started: %s (CPU-first loading, fp16, CPU offload).",
                 stage_name,
             )
             with _use_safetensors_pread():
@@ -721,13 +721,11 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
                     variant="fp16",
                     use_safetensors=True,
                     low_cpu_mem_usage=True,
-                    device_map="cuda",
                     token=token,
                 )
             _validate_loaded_components(
                 pipeline,
                 ("image_encoder", "unet", "vae"),
-                expected_device="cuda",
             )
             LOGGER.info(
                 "Model stage completed: %s (%.1f sec).",
@@ -737,8 +735,8 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
             stage_name = "configuring SVD-XT inference and CPU offload"
             stage_started = time.perf_counter()
             LOGGER.info("Model stage started: %s.", stage_name)
-            pipeline.reset_device_map()
             pipeline.unet.enable_forward_chunking()
+            # Install offload hooks while the pipeline is still CPU-resident.
             pipeline.enable_model_cpu_offload()
         else:
             stage_name = (
@@ -920,10 +918,69 @@ def _generate(
         )
         raise
     finally:
-        gc.collect()
+        # Drop references to per-generation objects before asking CUDA to
+        # release cached blocks. The resident pipeline is deliberately kept.
+        try:
+            del result
+        except UnboundLocalError:
+            pass
+        try:
+            del image
+        except UnboundLocalError:
+            pass
+        try:
+            del generator
+        except UnboundLocalError:
+            pass
+
+        # Delete only the studio's own temporary upload copy. Never remove an
+        # arbitrary caller-provided image path.
+        try:
+            temporary_image = Path(image_path)
+            studio_temp_image = Path("/content/input_image.png")
+            if (
+                temporary_image.exists()
+                and temporary_image.resolve() == studio_temp_image.resolve()
+            ):
+                temporary_image.unlink()
+                LOGGER.info("Deleted temporary input image: %s.", temporary_image)
+        except OSError:
+            LOGGER.warning(
+                "Could not delete temporary input image %s.",
+                image_path,
+                exc_info=True,
+            )
+
+        collected_objects = gc.collect()
+        LOGGER.info(
+            "Post-generation cleanup: Python garbage collector released %s objects.",
+            collected_objects,
+        )
+
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        LOGGER.debug("Released temporary GPU and Python memory.")
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                LOGGER.warning(
+                    "CUDA synchronize failed during post-generation cleanup.",
+                    exc_info=True,
+                )
+            try:
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+                torch.cuda.reset_peak_memory_stats()
+            except Exception:
+                LOGGER.warning(
+                    "CUDA cache cleanup failed after generation.",
+                    exc_info=True,
+                )
+
+        _log_memory_usage("after generation cleanup", torch)
+        LOGGER.info(
+            "Post-generation cleanup completed. The loaded model remains resident "
+            "for the next video; only temporary generation data and unused CUDA "
+            "cache blocks were released."
+        )
 
 
 def _resolve_video_timing(duration_seconds: float, fps: int) -> tuple[int, float]:
@@ -1404,7 +1461,7 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
                     pipeline,
                     image_path,
                     prompt.value,
-                    negative_prompt.value,
+                    "" if active_model_key == "ltx_2b_distilled" else negative_prompt.value,
                     width,
                     height,
                     frame_count,
@@ -1575,7 +1632,12 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
             if pipeline is not None:
                 previous_pipeline = pipeline
                 pipeline = None
-                previous_pipeline.remove_all_hooks()
+                try:
+                    remove_hooks = getattr(previous_pipeline, "remove_all_hooks", None)
+                    if callable(remove_hooks):
+                        remove_hooks()
+                except Exception:
+                    LOGGER.exception("Could not remove all hooks from previous pipeline.")
                 del previous_pipeline
                 gc.collect()
                 import torch
@@ -1653,8 +1715,11 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
     root.add_class("ltx-studio")
     display(root)
     display(FileLink(str(LOG_PATH)))
-
-    load_model(active_model_key, raise_on_failure=True)
+    status.value = (
+        '<div class="ltx-status">الواجهة جاهزة. اضغط «تحميل النموذج المختار» '
+        'لبدء تحميل النموذج عند الحاجة.</div>'
+    )
+    LOGGER.info("Studio UI is ready; model loading is deferred until user action.")
 
 
 def launch(save_to_drive: bool = False) -> None:
