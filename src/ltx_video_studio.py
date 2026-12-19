@@ -56,6 +56,26 @@ def _get_hf_token() -> str | None:
         return os.environ.get("HF_TOKEN")
 
 
+def _log_memory_usage(stage: str, torch: Any) -> None:
+    import psutil
+
+    memory = psutil.virtual_memory()
+    LOGGER.info(
+        "Memory %s: system available %.2f/%.2f GiB.",
+        stage,
+        memory.available / 1024**3,
+        memory.total / 1024**3,
+    )
+    if torch.cuda.is_available():
+        free_bytes, total_bytes = torch.cuda.mem_get_info()
+        LOGGER.info(
+            "Memory %s: GPU available %.2f/%.2f GiB.",
+            stage,
+            free_bytes / 1024**3,
+            total_bytes / 1024**3,
+        )
+
+
 def _fit_image(image: Any, width: int, height: int) -> Any:
     from PIL import Image
 
@@ -91,35 +111,51 @@ def _load_pipeline() -> Any:
         device.total_memory / 1024**3,
         MODEL_ID,
     )
+    _log_memory_usage("before model loading", torch)
     try:
         token = _get_hf_token()
-        LOGGER.info("Loading 8-bit text encoder.")
+        LOGGER.info("Loading 4-bit text encoder directly onto the GPU.")
         text_encoder = T5EncoderModel.from_pretrained(
             MODEL_ID,
             subfolder="text_encoder",
-            quantization_config=BitsAndBytesConfig(load_in_8bit=True),
+            quantization_config=BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_use_double_quant=True,
+            ),
             dtype=torch.float16,
+            device_map={"": torch.cuda.current_device()},
             low_cpu_mem_usage=True,
+            offload_state_dict=True,
             token=token,
         )
+        _log_memory_usage("after text encoder load", torch)
 
-        LOGGER.info("Loading video pipeline.")
+        LOGGER.info("Loading video pipeline with low-CPU-memory state-dict offloading.")
         pipeline = LTXImageToVideoPipeline.from_pretrained(
             MODEL_ID,
             text_encoder=text_encoder,
             torch_dtype=torch.float16,
             low_cpu_mem_usage=True,
+            offload_state_dict=True,
             use_safetensors=True,
             token=token,
         )
+        del text_encoder
+        gc.collect()
+        _log_memory_usage("after pipeline load", torch)
         pipeline.vae.enable_tiling()
         pipeline.vae.enable_slicing()
+        LOGGER.info("Enabling model CPU offload.")
         pipeline.enable_model_cpu_offload()
         gc.collect()
         torch.cuda.empty_cache()
+        _log_memory_usage("after CPU offload", torch)
         LOGGER.info("Model loaded and configured successfully.")
         return pipeline
     except Exception:
+        _log_memory_usage("after model loading failure", torch)
         LOGGER.exception("Model loading failed.")
         raise
 
