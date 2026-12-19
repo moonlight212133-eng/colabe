@@ -69,6 +69,12 @@ class ModelBackendTests(unittest.TestCase):
                         device="cpu",
                         backend="mmap",
                     )
+                    safetensors_torch.safe_open(
+                        "unet.safetensors",
+                        framework="pt",
+                        device="cpu",
+                        backend="mmap",
+                    )
                     return Pipeline()
 
             torch = types.ModuleType("torch")
@@ -88,10 +94,18 @@ class ModelBackendTests(unittest.TestCase):
                 available=8 * 1024**3, total=16 * 1024**3
             )
             modeling_utils = types.ModuleType("transformers.modeling_utils")
-            original_safe_open = lambda *args, **kwargs: calls.update(
-                safe_open_backend=kwargs["backend"]
-            )
+            safe_open_calls = []
+
+            def original_safe_open(*args, **kwargs):
+                safe_open_calls.append(kwargs["backend"])
+
             modeling_utils.safe_open = original_safe_open
+            safetensors = types.ModuleType("safetensors")
+            safetensors.__path__ = []
+            safetensors_torch = types.ModuleType("safetensors.torch")
+            original_torch_safe_open = original_safe_open
+            safetensors_torch.safe_open = original_torch_safe_open
+            safetensors.torch = safetensors_torch
             transformers = types.ModuleType("transformers")
             transformers.__path__ = []
             transformers.modeling_utils = modeling_utils
@@ -105,6 +119,8 @@ class ModelBackendTests(unittest.TestCase):
                     "psutil": psutil,
                     "transformers": transformers,
                     "transformers.modeling_utils": modeling_utils,
+                    "safetensors": safetensors,
+                    "safetensors.torch": safetensors_torch,
                 },
             ):
                 pipeline = studio["_load_pipeline"]("svd_xt")
@@ -116,8 +132,9 @@ class ModelBackendTests(unittest.TestCase):
             )
             self.assertEqual(calls["load_options"]["variant"], "fp16")
             self.assertTrue(calls["load_options"]["use_safetensors"])
-            self.assertEqual(calls["safe_open_backend"], "pread")
+            self.assertEqual(safe_open_calls, ["pread", "pread"])
             self.assertIs(modeling_utils.safe_open, original_safe_open)
+            self.assertIs(safetensors_torch.safe_open, original_torch_safe_open)
             self.assertTrue(calls["forward_chunking"])
             self.assertTrue(calls["tiling"])
             self.assertTrue(calls["slicing"])

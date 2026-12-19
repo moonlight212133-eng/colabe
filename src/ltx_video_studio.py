@@ -74,19 +74,23 @@ def _get_hf_token() -> str | None:
 
 @contextmanager
 def _use_safetensors_pread() -> Iterator[None]:
+    import safetensors.torch as safetensors_torch
     import transformers.modeling_utils as modeling_utils
 
-    original_safe_open = modeling_utils.safe_open
+    original_modeling_safe_open = modeling_utils.safe_open
+    original_torch_safe_open = safetensors_torch.safe_open
 
     def safe_open_with_pread(*args: Any, **kwargs: Any) -> Any:
         kwargs["backend"] = "pread"
-        return original_safe_open(*args, **kwargs)
+        return original_torch_safe_open(*args, **kwargs)
 
     modeling_utils.safe_open = safe_open_with_pread
+    safetensors_torch.safe_open = safe_open_with_pread
     try:
         yield
     finally:
-        modeling_utils.safe_open = original_safe_open
+        modeling_utils.safe_open = original_modeling_safe_open
+        safetensors_torch.safe_open = original_torch_safe_open
 
 
 def _log_memory_usage(stage: str, torch: Any) -> None:
