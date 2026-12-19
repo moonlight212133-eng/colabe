@@ -509,6 +509,7 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
     preview.add_class("ltx-preview")
     preview_box = widgets.VBox()
     image_bytes: bytes | None = None
+    default_image_path = Path(__file__).resolve().parent / "imgs" / "page_test.png"
 
     prompt = widgets.Textarea(
         value="The subject moves slowly and naturally, cinematic camera motion",
@@ -687,38 +688,57 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
             f' &nbsp;·&nbsp; المدة الفعلية: <b>{actual_duration:.2f} ثانية</b></div>'
         )
 
-    def on_upload_change(change: dict[str, Any]) -> None:
+    def set_image_preview(content: bytes, description: str) -> bool:
         nonlocal image_bytes
-        uploaded = change["new"]
-        if not uploaded:
-            image_bytes = None
-            preview_box.children = ()
-            return
-        item = next(iter(uploaded.values())) if isinstance(uploaded, dict) else uploaded[0]
-        content = item["content"] if isinstance(item, dict) else item.content
-        image_bytes = bytes(content)
         try:
-            with Image.open(BytesIO(image_bytes)) as source_image:
+            with Image.open(BytesIO(content)) as source_image:
                 thumbnail = source_image.convert("RGB")
                 thumbnail.thumbnail((520, 360))
                 preview_buffer = BytesIO()
                 thumbnail.save(preview_buffer, format="PNG")
+            image_bytes = content
             preview.value = preview_buffer.getvalue()
             preview_box.children = [
                 preview,
                 widgets.HTML(
-                    value=f'<div class="ltx-hint">تم تحميل الصورة · {len(image_bytes) / 1024:.0f} KB</div>'
+                    value=(
+                        f'<div class="ltx-hint">{escape(description)} · '
+                        f"{len(image_bytes) / 1024:.0f} KB</div>"
+                    )
                 ),
             ]
-            LOGGER.info("Image selected and preview decoded successfully.")
+            LOGGER.info("Image preview is ready: %s.", description)
+            return True
         except Exception as error:
             image_bytes = None
             preview_box.children = ()
-            LOGGER.exception("Could not read uploaded image.")
+            LOGGER.exception("Could not prepare image preview: %s.", description)
             status.value = (
                 f'<div class="ltx-status ltx-status-error">'
                 f"تعذرت قراءة الصورة: {escape(str(error))}</div>"
             )
+            return False
+
+    def load_default_image() -> bool:
+        if not default_image_path.is_file():
+            LOGGER.warning("Default test image is missing: %s.", default_image_path)
+            return False
+        try:
+            content = default_image_path.read_bytes()
+        except OSError:
+            LOGGER.exception("Could not read default test image: %s.", default_image_path)
+            return False
+        return set_image_preview(content, f"صورة التجربة الافتراضية: {default_image_path.name}")
+
+    def on_upload_change(change: dict[str, Any]) -> None:
+        uploaded = change["new"]
+        if not uploaded:
+            load_default_image()
+            return
+        item = next(iter(uploaded.values())) if isinstance(uploaded, dict) else uploaded[0]
+        content = item["content"] if isinstance(item, dict) else item.content
+        name = item.get("name", "الصورة المختارة") if isinstance(item, dict) else item.name
+        set_image_preview(bytes(content), f"تم تحميل {name}")
 
     def on_random_seed(_: Any) -> None:
         seed.value = randbelow(2**31)
@@ -810,6 +830,7 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
     for control in (aspect, quality, duration, fps):
         control.observe(update_timing, names="value")
     update_timing()
+    default_image_loaded = load_default_image()
 
     header = widgets.HTML(
         value=(
@@ -821,8 +842,13 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
     upload_section = section(
         "١ · الصورة",
         widgets.HTML(
-            value='<div class="ltx-hint">ارفع صورة JPG أو PNG أو WEBP '
-            "واضحة، وستظهر معاينتها هنا.</div>"
+            value=(
+                '<div class="ltx-hint">صورة التجربة الافتراضية محمّلة؛ '
+                "يمكنك اختيار صورة أخرى لاستبدالها.</div>"
+                if default_image_loaded
+                else '<div class="ltx-hint">ارفع صورة JPG أو PNG أو WEBP '
+                "واضحة، وستظهر معاينتها هنا.</div>"
+            )
         ),
         uploader,
         preview_box,

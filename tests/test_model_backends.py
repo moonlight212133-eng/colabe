@@ -1,4 +1,5 @@
 import contextlib
+import importlib.util
 import logging
 import os
 import runpy
@@ -11,6 +12,10 @@ from unittest.mock import patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "ltx_video_studio.py"
+UI_DEPENDENCIES_AVAILABLE = all(
+    importlib.util.find_spec(name) is not None
+    for name in ("ipywidgets", "IPython", "PIL")
+)
 
 
 @contextlib.contextmanager
@@ -49,6 +54,55 @@ class ModelBackendTests(unittest.TestCase):
             studio["launch"](save_to_drive=True)
 
             self.assertEqual(calls, [(True, "svd_xt")])
+
+    @unittest.skipUnless(UI_DEPENDENCIES_AVAILABLE, "UI dependencies are unavailable")
+    def test_studio_preloads_image_and_switches_model_from_settings(self):
+        import IPython.display
+        import ipywidgets
+
+        with load_studio() as studio:
+            calls = []
+
+            class Pipeline:
+                def remove_all_hooks(self):
+                    calls.append("released")
+
+            studio["_launch_studio"].__globals__["_load_pipeline"] = (
+                lambda key: (calls.append(key) or Pipeline())
+            )
+            fake_torch = types.ModuleType("torch")
+            fake_torch.cuda = types.SimpleNamespace(
+                is_available=lambda: False,
+                empty_cache=lambda: None,
+            )
+            rendered = []
+
+            with patch.dict(sys.modules, {"torch": fake_torch}), patch.object(
+                IPython.display, "display", side_effect=rendered.append
+            ):
+                studio["_launch_studio"](False, "svd_xt")
+
+                root = next(
+                    item
+                    for item in rendered
+                    if isinstance(item, ipywidgets.VBox)
+                    and "ltx-studio" in item._dom_classes
+                )
+                preview_box = root.children[1].children[3]
+                self.assertIn("page_test.png", preview_box.children[1].value)
+
+                advanced = root.children[7].children[1]
+                settings = advanced.children[0]
+                model_selector = settings.children[0].children[1]
+                load_button = settings.children[2]
+                self.assertEqual(model_selector.value, "svd_xt")
+
+                model_selector.value = "ltx"
+                load_button.click()
+
+            self.assertEqual(calls, ["svd_xt", "released", "ltx"])
+            self.assertEqual(root.children[2].layout.display, "flex")
+            self.assertEqual(root.children[3].layout.display, "none")
 
     def test_svd_loader_uses_fp16_and_cpu_offload(self):
         with load_studio() as studio:
