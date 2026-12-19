@@ -1,0 +1,185 @@
+import contextlib
+import logging
+import os
+import runpy
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+SOURCE = Path(__file__).resolve().parents[1] / "src" / "ltx_video_studio.py"
+
+
+@contextlib.contextmanager
+def load_studio():
+    original_directory = Path.cwd()
+    with tempfile.TemporaryDirectory() as directory:
+        os.chdir(directory)
+        module = runpy.run_path(str(SOURCE))
+        try:
+            yield module
+        finally:
+            for handler in list(module["LOGGER"].handlers):
+                module["LOGGER"].removeHandler(handler)
+                handler.flush()
+                handler.close()
+            logging.shutdown()
+            os.chdir(original_directory)
+
+
+class ModelBackendTests(unittest.TestCase):
+    def test_svd_xt_is_default_and_has_no_prompt_support(self):
+        with load_studio() as studio:
+            self.assertEqual(studio["DEFAULT_MODEL_KEY"], "svd_xt")
+            self.assertFalse(studio["MODEL_OPTIONS"]["svd_xt"]["supports_prompt"])
+            self.assertTrue(studio["MODEL_OPTIONS"]["ltx"]["supports_prompt"])
+
+    def test_svd_loader_uses_fp16_and_cpu_offload(self):
+        with load_studio() as studio:
+            calls = {}
+
+            class ModelComponent:
+                def enable_forward_chunking(self):
+                    calls["forward_chunking"] = True
+
+                def enable_tiling(self):
+                    calls["tiling"] = True
+
+                def enable_slicing(self):
+                    calls["slicing"] = True
+
+            class Pipeline:
+                unet = ModelComponent()
+                vae = ModelComponent()
+
+                def enable_model_cpu_offload(self):
+                    calls["cpu_offload"] = True
+
+            class PipelineFactory:
+                @staticmethod
+                def from_pretrained(model_id, **kwargs):
+                    calls["model_id"] = model_id
+                    calls["load_options"] = kwargs
+                    return Pipeline()
+
+            torch = types.ModuleType("torch")
+            torch.float16 = "float16"
+            torch.cuda = types.SimpleNamespace(
+                is_available=lambda: True,
+                get_device_properties=lambda _: types.SimpleNamespace(
+                    name="Test GPU", total_memory=16 * 1024**3
+                ),
+                mem_get_info=lambda: (12 * 1024**3, 16 * 1024**3),
+                empty_cache=lambda: None,
+            )
+            diffusers = types.ModuleType("diffusers")
+            diffusers.StableVideoDiffusionPipeline = PipelineFactory
+            psutil = types.ModuleType("psutil")
+            psutil.virtual_memory = lambda: types.SimpleNamespace(
+                available=8 * 1024**3, total=16 * 1024**3
+            )
+            studio["_load_pipeline"].__globals__["_get_hf_token"] = lambda: None
+
+            with patch.dict(
+                sys.modules,
+                {"torch": torch, "diffusers": diffusers, "psutil": psutil},
+            ):
+                pipeline = studio["_load_pipeline"]("svd_xt")
+
+            self.assertIsInstance(pipeline, Pipeline)
+            self.assertEqual(
+                calls["model_id"],
+                "stabilityai/stable-video-diffusion-img2vid-xt",
+            )
+            self.assertEqual(calls["load_options"]["variant"], "fp16")
+            self.assertTrue(calls["load_options"]["use_safetensors"])
+            self.assertTrue(calls["forward_chunking"])
+            self.assertTrue(calls["tiling"])
+            self.assertTrue(calls["slicing"])
+            self.assertTrue(calls["cpu_offload"])
+
+    def test_svd_generation_uses_fixed_frames_without_prompt(self):
+        with load_studio() as studio:
+            calls = {}
+
+            class ImageFile:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+            class Pipeline:
+                def __call__(self, **kwargs):
+                    calls.update(kwargs)
+                    return types.SimpleNamespace(frames=[["frame"]])
+
+            class Generator:
+                def __init__(self, device):
+                    self.device = device
+
+                def manual_seed(self, seed):
+                    self.seed = seed
+                    return self
+
+            torch = types.ModuleType("torch")
+            torch.Generator = Generator
+            torch.cuda = types.SimpleNamespace(
+                OutOfMemoryError=RuntimeError,
+                is_available=lambda: False,
+                empty_cache=lambda: None,
+            )
+            pil = types.ModuleType("PIL")
+            pil.__path__ = []
+            pil_image = types.ModuleType("PIL.Image")
+            pil_image.open = lambda _: ImageFile()
+            diffusers = types.ModuleType("diffusers")
+            diffusers.__path__ = []
+            diffusers_utils = types.ModuleType("diffusers.utils")
+
+            def export_to_video(frames, path, fps):
+                Path(path).write_bytes(b"video")
+                calls["export"] = (frames, fps)
+
+            diffusers_utils.export_to_video = export_to_video
+            studio["_generate"].__globals__["_fit_image"] = (
+                lambda _image, width, height: (width, height)
+            )
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "torch": torch,
+                    "PIL": pil,
+                    "PIL.Image": pil_image,
+                    "diffusers": diffusers,
+                    "diffusers.utils": diffusers_utils,
+                },
+            ):
+                video_path = studio["_generate"](
+                    Pipeline(),
+                    "input.png",
+                    "unused prompt",
+                    width=384,
+                    height=256,
+                    frames=17,
+                    fps=7,
+                    model_key="svd_xt",
+                )
+
+            self.assertEqual(calls["image"], (1024, 576))
+            self.assertEqual(calls["width"], 1024)
+            self.assertEqual(calls["height"], 576)
+            self.assertEqual(calls["num_frames"], 25)
+            self.assertEqual(calls["decode_chunk_size"], 2)
+            self.assertNotIn("prompt", calls)
+            self.assertNotIn("negative_prompt", calls)
+            self.assertEqual(calls["export"], (["frame"], 7))
+            self.assertTrue(video_path.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

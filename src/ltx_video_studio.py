@@ -12,7 +12,22 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
-MODEL_ID = "Lightricks/LTX-Video"
+MODEL_OPTIONS = {
+    "svd_xt": {
+        "label": "SVD-XT - أخف وافتراضي، بلا وصف نصي (صورة إلى فيديو)",
+        "model_id": "stabilityai/stable-video-diffusion-img2vid-xt",
+        "supports_prompt": False,
+    },
+    "ltx": {
+        "label": "LTX-Video - يدعم الوصف النصي، يحتاج ذاكرة High-RAM",
+        "model_id": "Lightricks/LTX-Video",
+        "supports_prompt": True,
+    },
+}
+DEFAULT_MODEL_KEY = "svd_xt"
+SVD_WIDTH = 1024
+SVD_HEIGHT = 576
+SVD_FRAMES = 25
 DEFAULT_NEGATIVE_PROMPT = "worst quality, blurry, jittery, distorted"
 OUTPUT_DIMENSIONS = {
     "cinema": {"low": (384, 256), "balanced": (480, 320), "high": (576, 384)},
@@ -108,12 +123,19 @@ def _fit_image(image: Any, width: int, height: int) -> Any:
     return image.crop((left, top, left + width, top + height))
 
 
-def _load_pipeline() -> Any:
+def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
+    if model_key not in MODEL_OPTIONS:
+        raise ValueError(f"Unknown video model: {model_key}")
+
+    model_id = MODEL_OPTIONS[model_key]["model_id"]
     LOGGER.info("Checking runtime and importing model dependencies.")
     try:
         import torch
-        from diffusers import LTXImageToVideoPipeline
-        from transformers import BitsAndBytesConfig, T5EncoderModel
+        if model_key == "svd_xt":
+            from diffusers import StableVideoDiffusionPipeline
+        else:
+            from diffusers import LTXImageToVideoPipeline
+            from transformers import BitsAndBytesConfig, T5EncoderModel
     except Exception:
         LOGGER.exception("Could not import model dependencies.")
         raise
@@ -127,50 +149,64 @@ def _load_pipeline() -> Any:
         "Using GPU %s (%.2f GiB VRAM); loading model %s.",
         device.name,
         device.total_memory / 1024**3,
-        MODEL_ID,
+        model_id,
     )
     _log_memory_usage("before model loading", torch)
     try:
         token = _get_hf_token()
-        LOGGER.info(
-            "Loading 4-bit text encoder on CPU with pread to avoid large mmap allocations."
-        )
-        with _use_safetensors_pread():
-            text_encoder = T5EncoderModel.from_pretrained(
-                MODEL_ID,
-                subfolder="text_encoder",
-                quantization_config=BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_compute_dtype=torch.float16,
-                    bnb_4bit_use_double_quant=True,
-                ),
-                dtype=torch.float16,
-                device_map={"": "cpu"},
+        if model_key == "svd_xt":
+            LOGGER.info("Loading SVD-XT fp16 pipeline with low-VRAM settings.")
+            pipeline = StableVideoDiffusionPipeline.from_pretrained(
+                model_id,
+                torch_dtype=torch.float16,
+                variant="fp16",
+                use_safetensors=True,
                 low_cpu_mem_usage=True,
-                offload_state_dict=True,
                 token=token,
             )
-        _log_memory_usage("after text encoder load", torch)
+            pipeline.unet.enable_forward_chunking()
+            pipeline.vae.enable_tiling()
+            pipeline.vae.enable_slicing()
+            pipeline.enable_model_cpu_offload()
+        else:
+            LOGGER.info(
+                "Loading 4-bit text encoder on CPU with pread to avoid large mmap allocations."
+            )
+            with _use_safetensors_pread():
+                text_encoder = T5EncoderModel.from_pretrained(
+                    model_id,
+                    subfolder="text_encoder",
+                    quantization_config=BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_compute_dtype=torch.float16,
+                        bnb_4bit_use_double_quant=True,
+                    ),
+                    dtype=torch.float16,
+                    device_map={"": "cpu"},
+                    low_cpu_mem_usage=True,
+                    offload_state_dict=True,
+                    token=token,
+                )
+            _log_memory_usage("after text encoder load", torch)
 
-        LOGGER.info("Loading video pipeline with low-CPU-memory state-dict offloading.")
-        pipeline = LTXImageToVideoPipeline.from_pretrained(
-            MODEL_ID,
-            text_encoder=text_encoder,
-            torch_dtype=torch.float16,
-            low_cpu_mem_usage=True,
-            offload_state_dict=True,
-            use_safetensors=True,
-            token=token,
-        )
-        del text_encoder
+            LOGGER.info("Loading LTX pipeline with low-CPU-memory state-dict offloading.")
+            pipeline = LTXImageToVideoPipeline.from_pretrained(
+                model_id,
+                text_encoder=text_encoder,
+                torch_dtype=torch.float16,
+                low_cpu_mem_usage=True,
+                offload_state_dict=True,
+                use_safetensors=True,
+                token=token,
+            )
+            del text_encoder
+            pipeline.vae.enable_tiling()
+            pipeline.vae.enable_slicing()
+            pipeline.enable_model_cpu_offload()
+
         gc.collect()
         _log_memory_usage("after pipeline load", torch)
-        pipeline.vae.enable_tiling()
-        pipeline.vae.enable_slicing()
-        LOGGER.info("Enabling model CPU offload.")
-        pipeline.enable_model_cpu_offload()
-        gc.collect()
         torch.cuda.empty_cache()
         _log_memory_usage("after CPU offload", torch)
         LOGGER.info("Model loaded and configured successfully.")
@@ -192,13 +228,20 @@ def _generate(
     steps: int = 25,
     seed: int = 42,
     fps: int = 24,
+    model_key: str = DEFAULT_MODEL_KEY,
 ) -> Path:
     import torch
     from PIL import Image
     from diffusers.utils import export_to_video
 
+    if model_key not in MODEL_OPTIONS:
+        raise ValueError(f"Unknown video model: {model_key}")
+    if model_key == "svd_xt":
+        width, height, frames = SVD_WIDTH, SVD_HEIGHT, SVD_FRAMES
+
     LOGGER.info(
-        "Starting video generation: resolution=%sx%s, frames=%s, steps=%s, seed=%s.",
+        "Starting %s video generation: resolution=%sx%s, frames=%s, steps=%s, seed=%s.",
+        model_key,
         width,
         height,
         frames,
@@ -225,16 +268,27 @@ def _generate(
             image = _fit_image(source_image, width, height)
         LOGGER.info("Input image prepared; running model inference.")
         generator = torch.Generator("cpu").manual_seed(int(seed))
-        result = pipeline(
-            image=image,
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            width=width,
-            height=height,
-            num_frames=frames,
-            num_inference_steps=steps,
-            generator=generator,
-        ).frames[0]
+        if model_key == "svd_xt":
+            result = pipeline(
+                image=image,
+                width=width,
+                height=height,
+                num_frames=frames,
+                num_inference_steps=steps,
+                decode_chunk_size=2,
+                generator=generator,
+            ).frames[0]
+        else:
+            result = pipeline(
+                image=image,
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                width=width,
+                height=height,
+                num_frames=frames,
+                num_inference_steps=steps,
+                generator=generator,
+            ).frames[0]
         LOGGER.info("Inference finished; exporting video to %s.", output_path)
         export_to_video(result, str(output_path), fps=fps)
         LOGGER.info("Video generation completed: %s.", output_path)
@@ -274,7 +328,7 @@ def _save_videos_to_drive(video_path: Path) -> None:
     LOGGER.info("Saved video to %s.", destination / video_path.name)
 
 
-def launch(save_to_drive: bool = False) -> None:
+def _launch_studio(save_to_drive: bool, model_key: str) -> None:
     import ipywidgets as widgets
     from IPython.display import FileLink, HTML, Video, clear_output, display
     from PIL import Image
@@ -282,7 +336,11 @@ def launch(save_to_drive: bool = False) -> None:
     from io import BytesIO
     from secrets import randbelow
 
-    LOGGER.info("Starting LTX-Video Studio.")
+    supports_prompt = MODEL_OPTIONS[model_key]["supports_prompt"]
+    LOGGER.info(
+        "Starting video studio with model %s.",
+        MODEL_OPTIONS[model_key]["model_id"],
+    )
     display(
         HTML(
             """
@@ -475,11 +533,16 @@ def launch(save_to_drive: bool = False) -> None:
         max=5.0,
         step=0.5,
         readout_format=".1f",
+        disabled=not supports_prompt,
         layout=widgets.Layout(width="100%"),
     )
     fps = widgets.Dropdown(
-        options=[("12 FPS", 12), ("16 FPS", 16), ("24 FPS", 24)],
-        value=24,
+        options=(
+            [("7 FPS - مناسب لـ SVD-XT", 7), ("12 FPS", 12), ("16 FPS", 16), ("24 FPS", 24)]
+            if not supports_prompt
+            else [("12 FPS", 12), ("16 FPS", 16), ("24 FPS", 24)]
+        ),
+        value=7 if not supports_prompt else 24,
         layout=widgets.Layout(width="100%"),
     )
     timing_summary = widgets.HTML()
@@ -511,18 +574,15 @@ def launch(save_to_drive: bool = False) -> None:
         indent=False,
         layout=widgets.Layout(width="100%"),
     )
+    advanced_fields = [
+        field("عدد خطوات التوليد", steps, "خطوات أكثر قد تحسن التفاصيل لكنها تزيد الوقت."),
+        seed_row,
+    ]
+    if supports_prompt:
+        advanced_fields.append(field("الوصف السلبي", negative_prompt))
+    advanced_fields.append(save_drive)
     advanced = widgets.Accordion(
-        children=[
-            widgets.VBox(
-                [
-                    field("عدد خطوات التوليد", steps, "خطوات أكثر قد تحسن التفاصيل لكنها تزيد الوقت."),
-                    seed_row,
-                    field("الوصف السلبي", negative_prompt),
-                    save_drive,
-                ],
-                layout=widgets.Layout(width="100%"),
-            )
-        ],
+        children=[widgets.VBox(advanced_fields, layout=widgets.Layout(width="100%"))],
         layout=widgets.Layout(width="100%"),
     )
     advanced.set_title(0, "إعدادات متقدمة")
@@ -542,8 +602,15 @@ def launch(save_to_drive: bool = False) -> None:
     output = widgets.Output()
 
     def update_timing(_: Any = None) -> None:
-        width, height = OUTPUT_DIMENSIONS[aspect.value][quality.value]
-        frame_count, actual_duration = _resolve_video_timing(duration.value, fps.value)
+        if supports_prompt:
+            width, height = OUTPUT_DIMENSIONS[aspect.value][quality.value]
+            frame_count, actual_duration = _resolve_video_timing(
+                duration.value, fps.value
+            )
+        else:
+            width, height = SVD_WIDTH, SVD_HEIGHT
+            frame_count = SVD_FRAMES
+            actual_duration = frame_count / fps.value
         timing_summary.value = (
             f'<div>الدقة: <b>{width} × {height}</b>'
             f' &nbsp;·&nbsp; الإطارات: <b>{frame_count}</b>'
@@ -599,12 +666,18 @@ def launch(save_to_drive: bool = False) -> None:
                 with Image.open(BytesIO(image_bytes)) as source_image:
                     source_image.convert("RGB").save(image_path, format="PNG")
 
-                width, height = OUTPUT_DIMENSIONS[aspect.value][quality.value]
-                frame_count, actual_duration = _resolve_video_timing(
-                    duration.value, fps.value
-                )
+                if supports_prompt:
+                    width, height = OUTPUT_DIMENSIONS[aspect.value][quality.value]
+                    frame_count, actual_duration = _resolve_video_timing(
+                        duration.value, fps.value
+                    )
+                else:
+                    width, height = SVD_WIDTH, SVD_HEIGHT
+                    frame_count = SVD_FRAMES
+                    actual_duration = frame_count / fps.value
                 LOGGER.info(
-                    "UI request: aspect=%s, quality=%s, duration=%.1fs, frames=%s, fps=%s, steps=%s.",
+                    "UI request: model=%s, aspect=%s, quality=%s, duration=%.1fs, frames=%s, fps=%s, steps=%s.",
+                    model_key,
                     aspect.value,
                     quality.value,
                     duration.value,
@@ -627,6 +700,7 @@ def launch(save_to_drive: bool = False) -> None:
                     steps.value,
                     seed.value,
                     fps.value,
+                    model_key=model_key,
                 )
                 clear_output()
                 display(Video(str(video_path), embed=True, width=560))
@@ -658,12 +732,15 @@ def launch(save_to_drive: bool = False) -> None:
         control.observe(update_timing, names="value")
     update_timing()
 
+    if supports_prompt:
+        subtitle = "حوّل صورة إلى فيديو مع وصف الحركة والإعدادات التي تختارها."
+    else:
+        subtitle = "SVD-XT يحوّل الصورة إلى 25 إطارًا ولا يستخدم وصفًا نصيًا."
     header = widgets.HTML(
         value=(
             '<div class="ltx-banner" dir="rtl">'
-            '<div class="ltx-title">استوديو LTX للفيديو</div>'
-            '<div class="ltx-subtitle">حوّل صورة واحدة إلى فيديو قصير '
-            "بوصف الحركة والإعدادات التي تختارها.</div></div>"
+            '<div class="ltx-title">استوديو تحويل الصور إلى فيديو</div>'
+            f'<div class="ltx-subtitle">{subtitle}</div></div>'
         )
     )
     upload_section = section(
@@ -675,36 +752,50 @@ def launch(save_to_drive: bool = False) -> None:
         uploader,
         preview_box,
     )
-    prompt_section = section(
-        "٢ · وصف الحركة",
-        field(
-            "الوصف الإيجابي (Prompt)",
-            prompt,
-            "اكتب الحركة المطلوبة، حركة الكاميرا، والإضاءة. الوصف الإنجليزي غالبًا يعطي نتائج أفضل.",
-        ),
-    )
-    visual_settings = section(
-        "٣ · شكل الفيديو",
-        widgets.HBox(
-            [
-                field("اتجاه الفيديو", aspect, width="50%"),
-                field("حجم الإخراج", quality, width="50%"),
-            ],
-            layout=widgets.Layout(width="100%"),
-        ),
-        widgets.HTML(
-            value='<div class="ltx-hint">الدقات الأعلى والمدة الأطول تحتاج وقتًا وذاكرة GPU أكبر.</div>'
-        ),
-    )
+    if supports_prompt:
+        prompt_section = section(
+            "٢ · وصف الحركة",
+            field(
+                "الوصف الإيجابي (Prompt)",
+                prompt,
+                "اكتب الحركة المطلوبة، حركة الكاميرا، والإضاءة. الوصف الإنجليزي غالبًا يعطي نتائج أفضل.",
+            ),
+        )
+        visual_settings = section(
+            "٣ · شكل الفيديو",
+            widgets.HBox(
+                [
+                    field("اتجاه الفيديو", aspect, width="50%"),
+                    field("حجم الإخراج", quality, width="50%"),
+                ],
+                layout=widgets.Layout(width="100%"),
+            ),
+            widgets.HTML(
+                value='<div class="ltx-hint">الدقات الأعلى والمدة الأطول تحتاج وقتًا وذاكرة GPU أكبر.</div>'
+            ),
+        )
+        timing_controls = [
+            field("المدة المطلوبة بالثواني", duration, width="50%"),
+            field("معدل الإطارات", fps, width="50%"),
+        ]
+    else:
+        prompt_section = section(
+            "٢ · التحكم بالحركة",
+            widgets.HTML(
+                value='<div class="ltx-hint">هذا النموذج لا يدعم Prompt؛ '
+                "يعتمد على الصورة المدخلة ويولّد 25 إطارًا بدقة 1024 × 576.</div>"
+            ),
+        )
+        visual_settings = section(
+            "٣ · دقة الإخراج",
+            widgets.HTML(
+                value='<div class="ltx-hint">SVD-XT يستخدم دقة ثابتة 1024 × 576.</div>'
+            ),
+        )
+        timing_controls = [field("معدل الإطارات", fps, width="100%")]
     timing_section = section(
         "٤ · المدة ومعدل الإطارات",
-        widgets.HBox(
-            [
-                field("المدة المطلوبة بالثواني", duration, width="50%"),
-                field("معدل الإطارات", fps, width="50%"),
-            ],
-            layout=widgets.Layout(width="100%"),
-        ),
+        widgets.HBox(timing_controls, layout=widgets.Layout(width="100%")),
         timing_summary,
     )
     advanced_section = section("خيارات إضافية", advanced)
@@ -733,7 +824,7 @@ def launch(save_to_drive: bool = False) -> None:
     pipeline = None
     try:
         LOGGER.info("Loading model; controls stay disabled until it is ready.")
-        pipeline = _load_pipeline()
+        pipeline = _load_pipeline(model_key)
         generate_button.disabled = False
         status.value = (
             '<div class="ltx-status ltx-status-ready">'
@@ -747,3 +838,99 @@ def launch(save_to_drive: bool = False) -> None:
             f"{escape(str(error))}</div>"
         )
         raise
+
+
+def launch(save_to_drive: bool = False) -> None:
+    import ipywidgets as widgets
+    from IPython.display import FileLink, HTML, clear_output, display
+
+    LOGGER.info("Displaying model selector; default model is %s.", DEFAULT_MODEL_KEY)
+    model_selector = widgets.Dropdown(
+        options=[(model["label"], key) for key, model in MODEL_OPTIONS.items()],
+        value=DEFAULT_MODEL_KEY,
+        description="النموذج",
+        layout=widgets.Layout(width="100%"),
+    )
+    model_info = widgets.HTML()
+    load_status = widgets.HTML(
+        value='<div class="ltx-status">اختر النموذج ثم اضغط تحميل.</div>'
+    )
+    load_button = widgets.Button(
+        description="تحميل النموذج وفتح الاستوديو",
+        icon="download",
+        button_style="primary",
+        layout=widgets.Layout(width="100%"),
+    )
+    studio_output = widgets.Output()
+
+    def update_model_info(_: Any = None) -> None:
+        if model_selector.value == "svd_xt":
+            model_info.value = (
+                '<div class="ltx-hint">الافتراضي: SVD-XT أخف للذاكرة، '
+                "بدقة 1024 × 576 و25 إطارًا. لا يدعم وصف الحركة النصي.</div>"
+            )
+        else:
+            model_info.value = (
+                '<div class="ltx-hint">LTX-Video يدعم وصف الحركة، '
+                "لكنه يحتاج ذاكرة High-RAM لتحميل T5.</div>"
+            )
+
+    def on_load_model(_: Any) -> None:
+        model_key = model_selector.value
+        load_button.disabled = True
+        model_selector.disabled = True
+        loaded = False
+        load_status.value = (
+            '<div class="ltx-status">جارٍ تحميل النموذج، قد يستغرق ذلك عدة دقائق...</div>'
+        )
+        with studio_output:
+            clear_output(wait=True)
+            try:
+                _launch_studio(save_to_drive, model_key)
+                loaded = True
+                load_status.value = (
+                    '<div class="ltx-status ltx-status-ready">'
+                    "تم تحميل النموذج. استخدم زر إنشاء الفيديو داخل الاستوديو.</div>"
+                )
+            except Exception as error:
+                LOGGER.exception("Selected model startup failed: %s.", model_key)
+                load_status.value = (
+                    '<div class="ltx-status ltx-status-error">'
+                    f"فشل تحميل النموذج: {type(error).__name__}: {error}</div>"
+                )
+                print(f"راجع سجل التشغيل: {LOG_PATH}")
+                display(FileLink(str(LOG_PATH)))
+            finally:
+                load_button.disabled = loaded
+                model_selector.disabled = loaded
+
+    model_selector.observe(update_model_info, names="value")
+    load_button.on_click(on_load_model)
+    update_model_info()
+
+    display(
+        HTML(
+            "<style>.ltx-model-picker{background:#0b1020;border:1px solid #26314a;"
+            "border-radius:16px;color:#e7edf8;margin:12px auto;max-width:980px;"
+            "padding:20px}.ltx-model-picker .widget-label{color:#d7dfed!important}"
+            ".ltx-model-picker select{background:#0c1322!important;color:#e7edf8!important}"
+            ".ltx-model-picker .ltx-hint{color:#9eacc4;font-size:13px}"
+            "</style>"
+        )
+    )
+    model_picker = widgets.VBox(
+        [
+            widgets.HTML(
+                '<div style="font-size:22px;font-weight:700">استوديو تحويل الصور إلى فيديو</div>'
+                '<div class="ltx-hint">اختر النموذج المناسب لذاكرتك واحتياجك.</div>'
+            ),
+            model_selector,
+            model_info,
+            load_status,
+            load_button,
+            studio_output,
+        ],
+        layout=widgets.Layout(width="100%", max_width="980px"),
+    )
+    model_picker.add_class("ltx-model-picker")
+    display(model_picker)
