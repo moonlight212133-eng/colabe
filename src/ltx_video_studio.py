@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import gc
+from importlib import metadata
 import logging
 import os
 import shutil
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -98,19 +100,117 @@ def _log_memory_usage(stage: str, torch: Any) -> None:
 
     memory = psutil.virtual_memory()
     LOGGER.info(
-        "Memory %s: system available %.2f/%.2f GiB.",
+        "RAM %s: host available %.2f/%.2f GiB.",
         stage,
         memory.available / 1024**3,
         memory.total / 1024**3,
     )
-    if torch.cuda.is_available():
-        free_bytes, total_bytes = torch.cuda.mem_get_info()
+    try:
+        process_memory = psutil.Process().memory_info()
+    except psutil.Error as error:
+        LOGGER.warning("Could not read process memory usage: %s", error)
+    else:
         LOGGER.info(
-            "Memory %s: GPU available %.2f/%.2f GiB.",
+            "RAM %s: process RSS %.2f GiB; virtual memory %.2f GiB.",
             stage,
-            free_bytes / 1024**3,
-            total_bytes / 1024**3,
+            process_memory.rss / 1024**3,
+            process_memory.vms / 1024**3,
         )
+    cgroup_files = (
+        (
+            Path("/sys/fs/cgroup/memory.current"),
+            Path("/sys/fs/cgroup/memory.max"),
+            "cgroup v2",
+        ),
+        (
+            Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+            Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            "cgroup v1",
+        ),
+    )
+    for usage_path, limit_path, cgroup_name in cgroup_files:
+        if not usage_path.is_file() or not limit_path.is_file():
+            continue
+        try:
+            usage_bytes = int(usage_path.read_text(encoding="utf-8").strip())
+            limit_text = limit_path.read_text(encoding="utf-8").strip()
+            limit_bytes = None if limit_text == "max" else int(limit_text)
+        except (OSError, ValueError) as error:
+            LOGGER.warning(
+                "Could not read %s memory limits: %s",
+                cgroup_name,
+                error,
+            )
+            break
+        if limit_bytes is None or limit_bytes >= 1 << 60:
+            LOGGER.info(
+                "RAM %s: %s usage %.2f GiB; no finite container limit reported.",
+                stage,
+                cgroup_name,
+                usage_bytes / 1024**3,
+            )
+        else:
+            LOGGER.info(
+                "RAM %s: %s usage %.2f/%.2f GiB; %.2f GiB available.",
+                stage,
+                cgroup_name,
+                usage_bytes / 1024**3,
+                limit_bytes / 1024**3,
+                max(0, limit_bytes - usage_bytes) / 1024**3,
+            )
+        break
+    else:
+        LOGGER.info("RAM %s: container memory limit is not exposed.", stage)
+
+    if torch.cuda.is_available():
+        try:
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+            LOGGER.info(
+                "VRAM %s: device available %.2f/%.2f GiB.",
+                stage,
+                free_bytes / 1024**3,
+                total_bytes / 1024**3,
+            )
+            LOGGER.info(
+                "VRAM %s: process allocated %.2f GiB; reserved %.2f GiB; peak allocated %.2f GiB; peak reserved %.2f GiB.",
+                stage,
+                torch.cuda.memory_allocated() / 1024**3,
+                torch.cuda.memory_reserved() / 1024**3,
+                torch.cuda.max_memory_allocated() / 1024**3,
+                torch.cuda.max_memory_reserved() / 1024**3,
+            )
+        except RuntimeError as error:
+            LOGGER.warning("Could not read CUDA memory usage: %s", error)
+
+
+def _log_runtime_versions(torch: Any) -> None:
+    packages = (
+        "diffusers",
+        "accelerate",
+        "transformers",
+        "safetensors",
+        "bitsandbytes",
+    )
+    package_versions = []
+    for package in packages:
+        try:
+            package_versions.append(f"{package}={metadata.version(package)}")
+        except metadata.PackageNotFoundError:
+            package_versions.append(f"{package}=not installed")
+
+    LOGGER.info(
+        "Runtime versions: Python %s; torch=%s; %s.",
+        sys.version.split()[0],
+        torch.__version__,
+        "; ".join(package_versions),
+    )
+    LOGGER.info(
+        "CUDA runtime: build=%s; allocator configuration=%s.",
+        torch.version.cuda,
+        os.environ.get("PYTORCH_ALLOC_CONF")
+        or os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+        or "default",
+    )
 
 
 def _fit_image(image: Any, width: int, height: int) -> Any:
@@ -133,6 +233,7 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
 
     model_id = MODEL_OPTIONS[model_key]["model_id"]
     LOGGER.info("Checking runtime and importing model dependencies.")
+    torch_was_imported = "torch" in sys.modules
     try:
         if model_key == "svd_xt":
             allocator_variable = (
@@ -159,9 +260,15 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
                 allocator_options[expandable_option] = "expandable_segments:True"
             os.environ[allocator_variable] = ",".join(allocator_options)
             LOGGER.info(
-                "Enabled expandable CUDA allocator segments with %s.",
+                "CUDA allocator configuration: %s=%s.",
                 allocator_variable,
+                os.environ[allocator_variable],
             )
+            if torch_was_imported:
+                LOGGER.warning(
+                    "PyTorch was already imported before allocator configuration; "
+                    "restart the runtime for this setting to take effect."
+                )
         import torch
         if model_key == "svd_xt":
             from diffusers import StableVideoDiffusionPipeline
@@ -172,23 +279,38 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
         LOGGER.exception("Could not import model dependencies.")
         raise
 
+    _log_runtime_versions(torch)
     if not torch.cuda.is_available():
         LOGGER.error("No CUDA GPU is available.")
         raise RuntimeError("Enable a GPU in Colab: Runtime > Change runtime type.")
 
     device = torch.cuda.get_device_properties(0)
     LOGGER.info(
-        "Using GPU %s (%.2f GiB VRAM); loading model %s.",
+        "Using GPU %s (%.2f GiB VRAM, compute capability %s.%s); loading model %s.",
         device.name,
         device.total_memory / 1024**3,
+        device.major,
+        device.minor,
         model_id,
     )
     _log_memory_usage("before model loading", torch)
+    torch.cuda.reset_peak_memory_stats()
+    stage_name = "resolving model credentials"
+    stage_started = time.perf_counter()
     try:
+        LOGGER.info("Model stage started: %s.", stage_name)
         token = _get_hf_token()
+        LOGGER.info(
+            "Model stage completed: %s (%.1f sec).",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
         if model_key == "svd_xt":
+            stage_name = "downloading and loading SVD-XT fp16 weights on CUDA"
+            stage_started = time.perf_counter()
             LOGGER.info(
-                "Loading SVD-XT fp16 components directly on GPU; reading safetensors weights with pread."
+                "Model stage started: %s (device_map=cuda, safetensors backend=pread).",
+                stage_name,
             )
             with _use_safetensors_pread():
                 pipeline = StableVideoDiffusionPipeline.from_pretrained(
@@ -200,14 +322,25 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
                     device_map="cuda",
                     token=token,
                 )
+            LOGGER.info(
+                "Model stage completed: %s (%.1f sec).",
+                stage_name,
+                time.perf_counter() - stage_started,
+            )
+            stage_name = "configuring SVD-XT inference and CPU offload"
+            stage_started = time.perf_counter()
+            LOGGER.info("Model stage started: %s.", stage_name)
             pipeline.reset_device_map()
             pipeline.unet.enable_forward_chunking()
             pipeline.vae.enable_tiling()
             pipeline.vae.enable_slicing()
             pipeline.enable_model_cpu_offload()
         else:
+            stage_name = "downloading and loading 4-bit LTX text encoder on CPU"
+            stage_started = time.perf_counter()
             LOGGER.info(
-                "Loading 4-bit text encoder on CPU with pread to avoid large mmap allocations."
+                "Model stage started: %s (safetensors backend=pread).",
+                stage_name,
             )
             with _use_safetensors_pread():
                 text_encoder = T5EncoderModel.from_pretrained(
@@ -225,9 +358,16 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
                     offload_state_dict=True,
                     token=token,
                 )
+            LOGGER.info(
+                "Model stage completed: %s (%.1f sec).",
+                stage_name,
+                time.perf_counter() - stage_started,
+            )
             _log_memory_usage("after text encoder load", torch)
 
-            LOGGER.info("Loading LTX pipeline with low-CPU-memory state-dict offloading.")
+            stage_name = "downloading and loading LTX pipeline"
+            stage_started = time.perf_counter()
+            LOGGER.info("Model stage started: %s.", stage_name)
             pipeline = LTXImageToVideoPipeline.from_pretrained(
                 model_id,
                 text_encoder=text_encoder,
@@ -237,20 +377,47 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
                 use_safetensors=True,
                 token=token,
             )
+            LOGGER.info(
+                "Model stage completed: %s (%.1f sec).",
+                stage_name,
+                time.perf_counter() - stage_started,
+            )
             del text_encoder
+            stage_name = "configuring LTX inference and CPU offload"
+            stage_started = time.perf_counter()
+            LOGGER.info("Model stage started: %s.", stage_name)
             pipeline.vae.enable_tiling()
             pipeline.vae.enable_slicing()
             pipeline.enable_model_cpu_offload()
 
-        gc.collect()
+        LOGGER.info(
+            "Model stage completed: %s (%.1f sec).",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
+        stage_name = "releasing temporary memory and checking final usage"
+        stage_started = time.perf_counter()
+        LOGGER.info("Model stage started: %s.", stage_name)
+        collected_objects = gc.collect()
+        LOGGER.info("Garbage collector released %s objects.", collected_objects)
         _log_memory_usage("after pipeline load", torch)
         torch.cuda.empty_cache()
         _log_memory_usage("after CPU offload", torch)
+        LOGGER.info(
+            "Model stage completed: %s (%.1f sec).",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
         LOGGER.info("Model loaded and configured successfully.")
         return pipeline
     except Exception:
+        LOGGER.error(
+            "Model loading failed during stage '%s' after %.1f sec.",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
         _log_memory_usage("after model loading failure", torch)
-        LOGGER.exception("Model loading failed.")
+        LOGGER.exception("Model loading traceback:")
         raise
 
 
@@ -299,11 +466,23 @@ def _generate(
     output_dir = Path("/content") if Path("/content").is_dir() else Path("outputs")
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f"video_{time.time_ns()}.mp4"
+    stage_name = "opening and preparing the input image"
+    stage_started = time.perf_counter()
 
     try:
+        LOGGER.info("Generation stage started: %s.", stage_name)
         with Image.open(image_path) as source_image:
             image = _fit_image(source_image, width, height)
-        LOGGER.info("Input image prepared; running model inference.")
+        LOGGER.info(
+            "Generation stage completed: %s (%.1f sec); prepared image dimensions=%sx%s.",
+            stage_name,
+            time.perf_counter() - stage_started,
+            image.width,
+            image.height,
+        )
+        stage_name = "running model inference"
+        stage_started = time.perf_counter()
+        LOGGER.info("Generation stage started: %s.", stage_name)
         generator = torch.Generator("cpu").manual_seed(int(seed))
         if model_key == "svd_xt":
             result = pipeline(
@@ -326,17 +505,37 @@ def _generate(
                 num_inference_steps=steps,
                 generator=generator,
             ).frames[0]
-        LOGGER.info("Inference finished; exporting video to %s.", output_path)
+        LOGGER.info(
+            "Generation stage completed: %s (%.1f sec).",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
+        stage_name = "exporting generated frames to video"
+        stage_started = time.perf_counter()
+        LOGGER.info("Generation stage started: %s; output=%s.", stage_name, output_path)
         export_to_video(result, str(output_path), fps=fps)
+        LOGGER.info(
+            "Generation stage completed: %s (%.1f sec).",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
         LOGGER.info("Video generation completed: %s.", output_path)
         return output_path
     except torch.cuda.OutOfMemoryError as error:
-        LOGGER.exception("GPU ran out of memory during video generation.")
+        LOGGER.exception(
+            "GPU ran out of memory during generation stage '%s' after %.1f sec.",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
         raise RuntimeError(
             "GPU ran out of memory. Reduce the resolution or frame count and retry."
         ) from error
     except Exception:
-        LOGGER.exception("Video generation or export failed.")
+        LOGGER.exception(
+            "Video generation failed during stage '%s' after %.1f sec.",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
         raise
     finally:
         gc.collect()

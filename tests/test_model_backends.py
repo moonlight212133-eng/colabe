@@ -154,16 +154,32 @@ class ModelBackendTests(unittest.TestCase):
             torch.cuda = types.SimpleNamespace(
                 is_available=lambda: True,
                 get_device_properties=lambda _: types.SimpleNamespace(
-                    name="Test GPU", total_memory=16 * 1024**3
+                    name="Test GPU",
+                    total_memory=16 * 1024**3,
+                    major=8,
+                    minor=0,
                 ),
                 mem_get_info=lambda: (12 * 1024**3, 16 * 1024**3),
+                memory_allocated=lambda: 0,
+                memory_reserved=lambda: 0,
+                max_memory_allocated=lambda: 0,
+                max_memory_reserved=lambda: 0,
+                reset_peak_memory_stats=lambda: None,
                 empty_cache=lambda: None,
             )
+            torch.__version__ = "test"
+            torch.version = types.SimpleNamespace(cuda="test")
             diffusers = types.ModuleType("diffusers")
             diffusers.StableVideoDiffusionPipeline = PipelineFactory
             psutil = types.ModuleType("psutil")
             psutil.virtual_memory = lambda: types.SimpleNamespace(
                 available=8 * 1024**3, total=16 * 1024**3
+            )
+            psutil.Process = lambda: types.SimpleNamespace(
+                memory_info=lambda: types.SimpleNamespace(
+                    rss=1024**3,
+                    vms=2 * 1024**3,
+                )
             )
             modeling_utils = types.ModuleType("transformers.modeling_utils")
             safe_open_calls = []
@@ -268,7 +284,10 @@ class ModelBackendTests(unittest.TestCase):
 
             diffusers_utils.export_to_video = export_to_video
             studio["_generate"].__globals__["_fit_image"] = (
-                lambda _image, width, height: (width, height)
+                lambda _image, width, height: types.SimpleNamespace(
+                    width=width,
+                    height=height,
+                )
             )
 
             with patch.dict(
@@ -292,7 +311,10 @@ class ModelBackendTests(unittest.TestCase):
                     model_key="svd_xt",
                 )
 
-            self.assertEqual(calls["image"], (1024, 576))
+            self.assertEqual(
+                (calls["image"].width, calls["image"].height),
+                (1024, 576),
+            )
             self.assertEqual(calls["width"], 1024)
             self.assertEqual(calls["height"], 576)
             self.assertEqual(calls["num_frames"], 25)
