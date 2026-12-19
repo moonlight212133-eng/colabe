@@ -30,7 +30,7 @@ MODEL_OPTIONS = {
 }
 DEFAULT_MODEL_KEY = "ltx_2b_distilled"
 MAX_RAM_GIB = 12
-MODEL_RAM_RESERVE_GIB = {"svd_xt": 6, "ltx_2b_distilled": 10}
+MODEL_RAM_RESERVE_GIB = {"svd_xt": 6, "ltx_2b_distilled": 9}
 INFERENCE_RAM_RESERVE_GIB = 1
 SVD_WIDTH = 1024
 SVD_HEIGHT = 576

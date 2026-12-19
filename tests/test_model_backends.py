@@ -69,6 +69,27 @@ class ModelBackendTests(unittest.TestCase):
                 with self.assertRaisesRegex(MemoryError, "12.00 GiB limit"):
                     studio["_check_ram_budget"]("model load", reserve_gib=6)
 
+    def test_ltx_ram_budget_allows_colab_baseline_without_exceeding_limit(self):
+        with load_studio() as studio:
+            psutil = types.ModuleType("psutil")
+            psutil.virtual_memory = lambda: types.SimpleNamespace(
+                available=int(10.19 * 1024**3),
+                total=int(12.67 * 1024**3),
+            )
+            studio["_read_cgroup_memory"] = lambda: None
+            with patch.dict(sys.modules, {"psutil": psutil}):
+                reserve = studio["MODEL_RAM_RESERVE_GIB"]["ltx_2b_distilled"]
+                studio["_check_ram_budget"]("LTX model load", reserve_gib=reserve)
+                psutil.virtual_memory = lambda: types.SimpleNamespace(
+                    available=int(9.5 * 1024**3),
+                    total=int(12.67 * 1024**3),
+                )
+                with self.assertRaisesRegex(MemoryError, "12.00 GiB limit"):
+                    studio["_check_ram_budget"](
+                        "LTX model load",
+                        reserve_gib=reserve,
+                    )
+
     def test_loaded_model_validation_rejects_meta_weights(self):
         with load_studio() as studio:
             component = types.SimpleNamespace(
