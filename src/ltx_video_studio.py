@@ -169,8 +169,11 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
                     variant="fp16",
                     use_safetensors=True,
                     low_cpu_mem_usage=True,
+                    device_map="balanced",
+                    max_memory={0: "12GiB"},
                     token=token,
                 )
+            pipeline.reset_device_map()
             pipeline.unet.enable_forward_chunking()
             pipeline.vae.enable_tiling()
             pipeline.vae.enable_slicing()

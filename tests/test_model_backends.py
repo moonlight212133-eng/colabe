@@ -122,8 +122,13 @@ class ModelBackendTests(unittest.TestCase):
                 unet = ModelComponent()
                 vae = ModelComponent()
 
+                def reset_device_map(self):
+                    calls["device_map_reset"] = True
+                    calls.setdefault("device_setup_order", []).append("reset")
+
                 def enable_model_cpu_offload(self):
                     calls["cpu_offload"] = True
+                    calls.setdefault("device_setup_order", []).append("offload")
 
             class PipelineFactory:
                 @staticmethod
@@ -199,12 +204,16 @@ class ModelBackendTests(unittest.TestCase):
             )
             self.assertEqual(calls["load_options"]["variant"], "fp16")
             self.assertTrue(calls["load_options"]["use_safetensors"])
+            self.assertEqual(calls["load_options"]["device_map"], "balanced")
+            self.assertEqual(calls["load_options"]["max_memory"], {0: "12GiB"})
             self.assertEqual(safe_open_calls, ["pread", "pread"])
             self.assertIs(modeling_utils.safe_open, original_safe_open)
             self.assertIs(safetensors_torch.safe_open, original_torch_safe_open)
             self.assertTrue(calls["forward_chunking"])
             self.assertTrue(calls["tiling"])
             self.assertTrue(calls["slicing"])
+            self.assertTrue(calls["device_map_reset"])
+            self.assertEqual(calls["device_setup_order"], ["reset", "offload"])
             self.assertTrue(calls["cpu_offload"])
 
     def test_svd_generation_uses_fixed_frames_without_prompt(self):
