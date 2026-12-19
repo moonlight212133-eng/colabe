@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 outputs/
+logs/
 *.mp4
 *.safetensors
 checkpoints/
