@@ -134,6 +134,34 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
     model_id = MODEL_OPTIONS[model_key]["model_id"]
     LOGGER.info("Checking runtime and importing model dependencies.")
     try:
+        if model_key == "svd_xt":
+            allocator_variable = (
+                "PYTORCH_ALLOC_CONF"
+                if "PYTORCH_ALLOC_CONF" in os.environ
+                else "PYTORCH_CUDA_ALLOC_CONF"
+            )
+            allocator_options = [
+                option.strip()
+                for option in os.environ.get(allocator_variable, "").split(",")
+                if option.strip()
+            ]
+            expandable_option = next(
+                (
+                    index
+                    for index, option in enumerate(allocator_options)
+                    if option.split(":", 1)[0].strip() == "expandable_segments"
+                ),
+                None,
+            )
+            if expandable_option is None:
+                allocator_options.append("expandable_segments:True")
+            else:
+                allocator_options[expandable_option] = "expandable_segments:True"
+            os.environ[allocator_variable] = ",".join(allocator_options)
+            LOGGER.info(
+                "Enabled expandable CUDA allocator segments with %s.",
+                allocator_variable,
+            )
         import torch
         if model_key == "svd_xt":
             from diffusers import StableVideoDiffusionPipeline

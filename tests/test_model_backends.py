@@ -183,19 +183,26 @@ class ModelBackendTests(unittest.TestCase):
             transformers.modeling_utils = modeling_utils
             studio["_load_pipeline"].__globals__["_get_hf_token"] = lambda: None
 
-            with patch.dict(
-                sys.modules,
-                {
-                    "torch": torch,
-                    "diffusers": diffusers,
-                    "psutil": psutil,
-                    "transformers": transformers,
-                    "transformers.modeling_utils": modeling_utils,
-                    "safetensors": safetensors,
-                    "safetensors.torch": safetensors_torch,
-                },
-            ):
-                pipeline = studio["_load_pipeline"]("svd_xt")
+            with patch.dict(os.environ):
+                os.environ.pop("PYTORCH_ALLOC_CONF", None)
+                os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128"
+                with patch.dict(
+                    sys.modules,
+                    {
+                        "torch": torch,
+                        "diffusers": diffusers,
+                        "psutil": psutil,
+                        "transformers": transformers,
+                        "transformers.modeling_utils": modeling_utils,
+                        "safetensors": safetensors,
+                        "safetensors.torch": safetensors_torch,
+                    },
+                ):
+                    pipeline = studio["_load_pipeline"]("svd_xt")
+                self.assertEqual(
+                    os.environ["PYTORCH_CUDA_ALLOC_CONF"],
+                    "max_split_size_mb:128,expandable_segments:True",
+                )
 
             self.assertIsInstance(pipeline, Pipeline)
             self.assertEqual(
