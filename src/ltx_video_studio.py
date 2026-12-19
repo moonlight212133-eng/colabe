@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 from importlib import metadata
+import json
 import logging
 import os
 import shutil
@@ -11,28 +12,47 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterator
 
 
 MODEL_OPTIONS = {
     "svd_xt": {
-        "label": "SVD-XT - أخف وافتراضي، بلا وصف نصي (صورة إلى فيديو)",
+        "label": "SVD-XT - بديل أخف، بلا وصف نصي (صورة إلى فيديو)",
         "model_id": "stabilityai/stable-video-diffusion-img2vid-xt",
         "supports_prompt": False,
     },
-    "ltx": {
-        "label": "LTX-Video - يدعم الوصف النصي، يحتاج ذاكرة High-RAM",
+    "ltx_2b_distilled": {
+        "label": "LTX-Video 2B distilled - افتراضي، يدعم الوصف النصي",
         "model_id": "Lightricks/LTX-Video",
         "supports_prompt": True,
     },
 }
-DEFAULT_MODEL_KEY = "svd_xt"
+DEFAULT_MODEL_KEY = "ltx_2b_distilled"
 MAX_RAM_GIB = 12
-MODEL_RAM_RESERVE_GIB = {"svd_xt": 6, "ltx": 10}
+MODEL_RAM_RESERVE_GIB = {"svd_xt": 6, "ltx_2b_distilled": 10}
 INFERENCE_RAM_RESERVE_GIB = 1
 SVD_WIDTH = 1024
 SVD_HEIGHT = 576
 SVD_FRAMES = 25
+LTX_DISTILLED_CHECKPOINT = "ltxv-2b-0.9.8-distilled.safetensors"
+LTX_DISTILLED_UPSCALER = "ltxv-spatial-upscaler-0.9.8.safetensors"
+LTX_DISTILLED_TEXT_ENCODER = "PixArt-alpha/PixArt-XL-2-1024-MS"
+LTX_DISTILLED_STEPS = 10
+LTX_DISTILLED_FIRST_PASS = {
+    "timesteps": [1.0000, 0.9937, 0.9875, 0.9812, 0.9750, 0.9094, 0.7250],
+    "guidance_scale": 1,
+    "stg_scale": 0,
+    "rescaling_scale": 1,
+    "skip_block_list": [42],
+}
+LTX_DISTILLED_SECOND_PASS = {
+    "timesteps": [0.9094, 0.7250, 0.4219],
+    "guidance_scale": 1,
+    "stg_scale": 0,
+    "rescaling_scale": 1,
+    "skip_block_list": [42],
+}
 DEFAULT_NEGATIVE_PROMPT = "worst quality, blurry, jittery, distorted"
 OUTPUT_DIMENSIONS = {
     "cinema": {"low": (384, 256), "balanced": (480, 320), "high": (576, 384)},
@@ -79,11 +99,13 @@ def _get_hf_token() -> str | None:
 
 @contextmanager
 def _use_safetensors_pread() -> Iterator[None]:
+    import safetensors
     import safetensors.torch as safetensors_torch
     import transformers.modeling_utils as transformers_modeling_utils
     import diffusers.models.model_loading_utils as diffusers_model_loading_utils
     import diffusers.models.modeling_utils as diffusers_modeling_utils
 
+    original_safe_open = safetensors.safe_open
     original_modeling_safe_open = transformers_modeling_utils.safe_open
     original_torch_safe_open = safetensors_torch.safe_open
     original_torch_load_file = safetensors_torch.load_file
@@ -125,6 +147,7 @@ def _use_safetensors_pread() -> Iterator[None]:
             **kwargs,
         )
 
+    safetensors.safe_open = safe_open_with_pread
     transformers_modeling_utils.safe_open = safe_open_with_pread
     safetensors_torch.safe_open = safe_open_with_pread
     safetensors_torch.load_file = load_file_with_pread
@@ -136,6 +159,7 @@ def _use_safetensors_pread() -> Iterator[None]:
     try:
         yield
     finally:
+        safetensors.safe_open = original_safe_open
         transformers_modeling_utils.safe_open = original_modeling_safe_open
         safetensors_torch.safe_open = original_torch_safe_open
         safetensors_torch.load_file = original_torch_load_file
@@ -315,6 +339,244 @@ def _validate_loaded_components(
         )
 
 
+class _LTX2BDistilledPipeline:
+    def __init__(self, pipeline: Any, device: Any) -> None:
+        self.pipeline = pipeline
+        self.device = device
+
+    def remove_all_hooks(self) -> None:
+        self.pipeline.video_pipeline.remove_all_hooks()
+
+    def __call__(
+        self,
+        *,
+        image: Any,
+        prompt: str,
+        negative_prompt: str,
+        width: int,
+        height: int,
+        num_frames: int,
+        num_inference_steps: int,
+        generator: Any,
+        frame_rate: int,
+    ) -> Any:
+        import numpy as np
+        import torch.nn.functional as functional
+        from PIL import Image
+        from ltx_video.inference import (
+            calculate_padding,
+            load_image_to_tensor_with_resize_and_crop,
+        )
+        from ltx_video.pipelines.pipeline_ltx_video import ConditioningItem
+        from ltx_video.utils.skip_layer_strategy import SkipLayerStrategy
+
+        if num_inference_steps != LTX_DISTILLED_STEPS:
+            raise ValueError(
+                f"The distilled LTX recipe uses {LTX_DISTILLED_STEPS} fixed steps."
+            )
+
+        padded_height = ((height - 1) // 32 + 1) * 32
+        padded_width = ((width - 1) // 32 + 1) * 32
+        padded_frames = ((num_frames - 2) // 8 + 1) * 8 + 1
+        padding = calculate_padding(height, width, padded_height, padded_width)
+        conditioning = load_image_to_tensor_with_resize_and_crop(
+            image,
+            target_height=height,
+            target_width=width,
+        )
+        conditioning = functional.pad(conditioning, padding)
+        conditioning_items = [
+            ConditioningItem(
+                media_item=conditioning,
+                media_frame_number=0,
+                conditioning_strength=1.0,
+            )
+        ]
+        result = self.pipeline(
+            downscale_factor=0.6666666,
+            decode_timestep=0.05,
+            decode_noise_scale=0.025,
+            stochastic_sampling=False,
+            first_pass=LTX_DISTILLED_FIRST_PASS,
+            second_pass=LTX_DISTILLED_SECOND_PASS,
+            skip_layer_strategy=SkipLayerStrategy.AttentionValues,
+            generator=generator,
+            output_type="pt",
+            callback_on_step_end=None,
+            height=padded_height,
+            width=padded_width,
+            num_frames=padded_frames,
+            frame_rate=frame_rate,
+            prompt=prompt,
+            prompt_attention_mask=None,
+            negative_prompt=negative_prompt,
+            negative_prompt_attention_mask=None,
+            media_items=None,
+            conditioning_items=conditioning_items,
+            is_video=True,
+            vae_per_channel_normalize=True,
+            image_cond_noise_scale=0.15,
+            mixed_precision=False,
+            offload_to_cpu=False,
+            device=self.device,
+            enhance_prompt=False,
+        ).images
+
+        pad_left, pad_right, pad_top, pad_bottom = padding
+        bottom = -pad_bottom if pad_bottom else result.shape[3]
+        right = -pad_right if pad_right else result.shape[4]
+        result = result[:, :, :num_frames, pad_top:bottom, pad_left:right]
+        frames = []
+        for frame in result[0].permute(1, 2, 3, 0).float().cpu().numpy():
+            frame_image = Image.fromarray(
+                (np.clip(frame, 0, 1) * 255).astype(np.uint8)
+            )
+            if frame_image.size != (width, height):
+                frame_image = frame_image.resize(
+                    (width, height),
+                    Image.Resampling.LANCZOS,
+                )
+            frames.append(frame_image)
+        return SimpleNamespace(frames=[frames])
+
+
+def _load_ltx_2b_distilled_pipeline(
+    model_id: str,
+    token: str | None,
+    torch: Any,
+) -> _LTX2BDistilledPipeline:
+    from huggingface_hub import hf_hub_download
+
+    checkpoint_path = hf_hub_download(
+        repo_id=model_id,
+        filename=LTX_DISTILLED_CHECKPOINT,
+        token=token,
+    )
+    upscaler_path = hf_hub_download(
+        repo_id=model_id,
+        filename=LTX_DISTILLED_UPSCALER,
+        token=token,
+    )
+    device = torch.device("cuda")
+
+    with _use_safetensors_pread():
+        from safetensors import safe_open
+        from transformers import BitsAndBytesConfig, T5EncoderModel, T5Tokenizer
+        from ltx_video.models.autoencoders.causal_video_autoencoder import (
+            CausalVideoAutoencoder,
+        )
+        from ltx_video.models.autoencoders.latent_upsampler import LatentUpsampler
+        from ltx_video.models.transformers.symmetric_patchifier import (
+            SymmetricPatchifier,
+        )
+        from ltx_video.models.transformers.transformer3d import Transformer3DModel
+        from ltx_video.pipelines.pipeline_ltx_video import (
+            LTXMultiScalePipeline,
+            LTXVideoPipeline,
+        )
+        from ltx_video.schedulers.rf import RectifiedFlowScheduler
+
+        with safe_open(checkpoint_path, framework="pt", device="cpu") as safe_file:
+            metadata = safe_file.metadata() or {}
+        checkpoint_config = json.loads(metadata.get("config", "{}"))
+        allowed_inference_steps = checkpoint_config.get("allowed_inference_steps")
+
+        LOGGER.info("Loading the 4-bit PixArt text encoder on CUDA.")
+        text_encoder = T5EncoderModel.from_pretrained(
+            LTX_DISTILLED_TEXT_ENCODER,
+            subfolder="text_encoder",
+            quantization_config=BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_use_double_quant=True,
+            ),
+            torch_dtype=torch.float16,
+            device_map={"": "cuda:0"},
+            low_cpu_mem_usage=True,
+            offload_state_dict=True,
+            token=token,
+        )
+        tokenizer = T5Tokenizer.from_pretrained(
+            LTX_DISTILLED_TEXT_ENCODER,
+            subfolder="tokenizer",
+            token=token,
+        )
+        vae = CausalVideoAutoencoder.from_pretrained(
+            checkpoint_path,
+            torch_dtype=torch.float16,
+            low_cpu_mem_usage=True,
+        )
+        transformer = Transformer3DModel.from_pretrained(
+            checkpoint_path,
+            torch_dtype=torch.float16,
+            low_cpu_mem_usage=True,
+            offload_state_dict=True,
+        )
+        scheduler = RectifiedFlowScheduler.from_pretrained(checkpoint_path)
+        patchifier = SymmetricPatchifier(patch_size=1)
+        vae = vae.to(device)
+        transformer = transformer.to(device)
+
+        class ResidentQuantizedTextEncoder(torch.nn.Module):
+            def __init__(self, model: Any) -> None:
+                super().__init__()
+                self.model = model
+
+            def forward(self, *args: Any, **kwargs: Any) -> Any:
+                return self.model(*args, **kwargs)
+
+            def to(self, *args: Any, **kwargs: Any) -> Any:
+                destination = kwargs.get("device")
+                if destination is None and args:
+                    destination = args[0]
+                if (
+                    destination is not None
+                    and torch.device(destination).type != device.type
+                ):
+                    raise RuntimeError(
+                        "The quantized LTX text encoder must remain on its load device."
+                    )
+                return self
+
+            def __getattr__(self, name: str) -> Any:
+                try:
+                    return super().__getattr__(name)
+                except AttributeError:
+                    model = super().__getattr__("model")
+                    return getattr(model, name)
+
+        text_encoder = ResidentQuantizedTextEncoder(text_encoder)
+        video_pipeline = LTXVideoPipeline(
+            transformer=transformer,
+            patchifier=patchifier,
+            text_encoder=text_encoder,
+            tokenizer=tokenizer,
+            scheduler=scheduler,
+            vae=vae,
+            prompt_enhancer_image_caption_model=None,
+            prompt_enhancer_image_caption_processor=None,
+            prompt_enhancer_llm_model=None,
+            prompt_enhancer_llm_tokenizer=None,
+            allowed_inference_steps=allowed_inference_steps,
+        )
+        latent_upsampler = LatentUpsampler.from_pretrained(
+            upscaler_path,
+            torch_dtype=torch.float16,
+            low_cpu_mem_usage=True,
+        ).to(device)
+        pipeline = LTXMultiScalePipeline(
+            video_pipeline,
+            latent_upsampler=latent_upsampler,
+        )
+
+    _validate_loaded_components(
+        video_pipeline,
+        ("transformer", "text_encoder", "vae"),
+    )
+    return _LTX2BDistilledPipeline(pipeline, device)
+
+
 def _log_runtime_versions(torch: Any) -> None:
     packages = (
         "diffusers",
@@ -404,9 +666,6 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
         import torch
         if model_key == "svd_xt":
             from diffusers import StableVideoDiffusionPipeline
-        else:
-            from diffusers import LTXImageToVideoPipeline
-            from transformers import BitsAndBytesConfig, T5EncoderModel
     except Exception:
         LOGGER.exception("Could not import model dependencies.")
         raise
@@ -480,59 +739,16 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
             pipeline.unet.enable_forward_chunking()
             pipeline.enable_model_cpu_offload()
         else:
-            stage_name = "downloading and loading 4-bit LTX text encoder on CPU"
+            stage_name = (
+                "downloading official LTX-Video 2B distilled weights and "
+                "loading the pipeline"
+            )
             stage_started = time.perf_counter()
             LOGGER.info(
-                "Model stage started: %s (safetensors backend=pread).",
+                "Model stage started: %s (fp16, 4-bit text encoder, safetensors backend=pread).",
                 stage_name,
             )
-            with _use_safetensors_pread():
-                text_encoder = T5EncoderModel.from_pretrained(
-                    model_id,
-                    subfolder="text_encoder",
-                    quantization_config=BitsAndBytesConfig(
-                        load_in_4bit=True,
-                        bnb_4bit_quant_type="nf4",
-                        bnb_4bit_compute_dtype=torch.float16,
-                        bnb_4bit_use_double_quant=True,
-                    ),
-                    dtype=torch.float16,
-                    device_map={"": "cpu"},
-                    low_cpu_mem_usage=True,
-                    offload_state_dict=True,
-                    token=token,
-                )
-            LOGGER.info(
-                "Model stage completed: %s (%.1f sec).",
-                stage_name,
-                time.perf_counter() - stage_started,
-            )
-            _log_memory_usage("after text encoder load", torch)
-
-            stage_name = "downloading and loading LTX pipeline"
-            stage_started = time.perf_counter()
-            LOGGER.info("Model stage started: %s.", stage_name)
-            pipeline = LTXImageToVideoPipeline.from_pretrained(
-                model_id,
-                text_encoder=text_encoder,
-                torch_dtype=torch.float16,
-                low_cpu_mem_usage=True,
-                offload_state_dict=True,
-                use_safetensors=True,
-                token=token,
-            )
-            LOGGER.info(
-                "Model stage completed: %s (%.1f sec).",
-                stage_name,
-                time.perf_counter() - stage_started,
-            )
-            del text_encoder
-            stage_name = "configuring LTX inference and CPU offload"
-            stage_started = time.perf_counter()
-            LOGGER.info("Model stage started: %s.", stage_name)
-            pipeline.vae.enable_tiling()
-            pipeline.vae.enable_slicing()
-            pipeline.enable_model_cpu_offload()
+            pipeline = _load_ltx_2b_distilled_pipeline(model_id, token, torch)
 
         LOGGER.info(
             "Model stage completed: %s (%.1f sec).",
@@ -547,7 +763,12 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
         _check_ram_budget("after model loading")
         _log_memory_usage("after pipeline load", torch)
         torch.cuda.empty_cache()
-        _log_memory_usage("after CPU offload", torch)
+        _log_memory_usage(
+            "after SVD CPU offload"
+            if model_key == "svd_xt"
+            else "after resident LTX setup",
+            torch,
+        )
         LOGGER.info(
             "Model stage completed: %s (%.1f sec).",
             stage_name,
@@ -587,6 +808,10 @@ def _generate(
         raise ValueError(f"Unknown video model: {model_key}")
     if model_key == "svd_xt":
         width, height, frames = SVD_WIDTH, SVD_HEIGHT, SVD_FRAMES
+    elif steps != LTX_DISTILLED_STEPS:
+        raise ValueError(
+            f"LTX-Video 2B distilled uses {LTX_DISTILLED_STEPS} fixed steps."
+        )
 
     LOGGER.info(
         "Starting %s video generation: resolution=%sx%s, frames=%s, steps=%s, seed=%s.",
@@ -658,6 +883,7 @@ def _generate(
                 num_frames=frames,
                 num_inference_steps=steps,
                 generator=generator,
+                frame_rate=fps,
             ).frames[0]
         LOGGER.info(
             "Generation stage completed: %s (%.1f sec).",
@@ -946,7 +1172,7 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
     timing_summary.add_class("ltx-timing")
 
     steps = widgets.IntSlider(
-        value=25,
+        value=LTX_DISTILLED_STEPS if supports_prompt else 25,
         min=10,
         max=40,
         step=1,
@@ -989,7 +1215,11 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
         model_selector,
         "تغيير النموذج يحمّله عند الضغط على الزر؛ قد يستغرق ذلك عدة دقائق.",
     )
-    negative_prompt_field = field("الوصف السلبي", negative_prompt)
+    negative_prompt_field = field(
+        "الوصف السلبي",
+        negative_prompt,
+        "الوصفة الرسمية لـLTX-Video 2B distilled لا تستخدم الوصف السلبي.",
+    )
     duration_field = field("المدة المطلوبة بالثواني", duration, width="50%")
     fps_field = field("معدل الإطارات", fps, width="50%")
     pipeline: Any | None = None
@@ -1282,6 +1512,8 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
 
     def update_model_layout() -> None:
         is_ltx = supports_prompt
+        steps.disabled = is_ltx
+        steps.value = LTX_DISTILLED_STEPS if is_ltx else 25
         prompt_section.layout.display = "flex" if is_ltx else "none"
         svd_motion_section.layout.display = "none" if is_ltx else "flex"
         ltx_visual_settings.layout.display = "flex" if is_ltx else "none"
@@ -1290,6 +1522,7 @@ def _launch_studio(save_to_drive: bool, model_key: str) -> None:
         duration.disabled = not is_ltx
         fps_field.layout.width = "50%" if is_ltx else "100%"
         negative_prompt_field.layout.display = "flex" if is_ltx else "none"
+        negative_prompt.disabled = is_ltx
         header.value = (
             '<div class="ltx-banner" dir="rtl">'
             '<div class="ltx-title">استوديو تحويل الصور إلى فيديو</div>'

@@ -1,11 +1,15 @@
 accelerate
 bitsandbytes
-diffusers
+diffusers==0.32.2
 imageio
 imageio-ffmpeg
 ipywidgets
 pillow
 psutil
 sentencepiece==0.2.1
-transformers
+transformers==4.51.3
+huggingface-hub==0.30.2
+ltx-video @ git+https://github.com/Lightricks/LTX-Video.git@4b2d053057623ddd4d0a1d3e9cd28890e9ef487f
+pyyaml
+torchvision
 

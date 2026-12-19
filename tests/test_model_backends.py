@@ -92,11 +92,13 @@ class ModelBackendTests(unittest.TestCase):
                     expected_device="cuda",
                 )
 
-    def test_svd_xt_is_default_and_has_no_prompt_support(self):
+    def test_ltx_2b_distilled_is_default_and_supports_prompts(self):
         with load_studio() as studio:
-            self.assertEqual(studio["DEFAULT_MODEL_KEY"], "svd_xt")
+            self.assertEqual(studio["DEFAULT_MODEL_KEY"], "ltx_2b_distilled")
             self.assertFalse(studio["MODEL_OPTIONS"]["svd_xt"]["supports_prompt"])
-            self.assertTrue(studio["MODEL_OPTIONS"]["ltx"]["supports_prompt"])
+            self.assertTrue(
+                studio["MODEL_OPTIONS"]["ltx_2b_distilled"]["supports_prompt"]
+            )
 
     def test_launch_opens_studio_directly_with_default_model(self):
         with load_studio() as studio:
@@ -109,7 +111,7 @@ class ModelBackendTests(unittest.TestCase):
 
             studio["launch"](save_to_drive=True)
 
-            self.assertEqual(calls, [(True, "svd_xt")])
+            self.assertEqual(calls, [(True, "ltx_2b_distilled")])
 
     @unittest.skipUnless(UI_DEPENDENCIES_AVAILABLE, "UI dependencies are unavailable")
     def test_studio_preloads_image_and_switches_model_from_settings(self):
@@ -153,10 +155,13 @@ class ModelBackendTests(unittest.TestCase):
                 load_button = settings.children[2]
                 self.assertEqual(model_selector.value, "svd_xt")
 
-                model_selector.value = "ltx"
+                model_selector.value = "ltx_2b_distilled"
                 load_button.click()
 
-            self.assertEqual(calls, ["svd_xt", "released", "ltx"])
+            self.assertEqual(
+                calls,
+                ["svd_xt", "released", "ltx_2b_distilled"],
+            )
             self.assertEqual(root.children[2].layout.display, "flex")
             self.assertEqual(root.children[3].layout.display, "none")
 
@@ -281,6 +286,7 @@ class ModelBackendTests(unittest.TestCase):
             modeling_utils.safe_open = original_safe_open
             safetensors = types.ModuleType("safetensors")
             safetensors.__path__ = []
+            safetensors.safe_open = original_safe_open
             safetensors_torch = types.ModuleType("safetensors.torch")
             original_torch_safe_open = original_safe_open
             safetensors_torch.safe_open = original_torch_safe_open
@@ -360,6 +366,7 @@ class ModelBackendTests(unittest.TestCase):
                 "original_diffusers_load_state_dict_called",
                 calls,
             )
+            self.assertIs(safetensors.safe_open, original_safe_open)
             self.assertIs(modeling_utils.safe_open, original_safe_open)
             self.assertIs(safetensors_torch.safe_open, original_torch_safe_open)
             self.assertIs(safetensors_torch.load_file, original_load_file)
@@ -377,6 +384,102 @@ class ModelBackendTests(unittest.TestCase):
             self.assertTrue(calls["device_map_reset"])
             self.assertEqual(calls["device_setup_order"], ["reset", "offload"])
             self.assertTrue(calls["cpu_offload"])
+
+    def test_ltx_distilled_generation_passes_prompt_and_frame_rate(self):
+        with load_studio() as studio:
+            calls = {}
+
+            class ImageFile:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+            class Pipeline:
+                def __call__(self, **kwargs):
+                    calls.update(kwargs)
+                    return types.SimpleNamespace(frames=[["frame"]])
+
+            class Generator:
+                def __init__(self, device):
+                    self.device = device
+
+                def manual_seed(self, seed):
+                    self.seed = seed
+                    return self
+
+            torch = types.ModuleType("torch")
+            torch.Generator = Generator
+            torch.cuda = types.SimpleNamespace(
+                OutOfMemoryError=RuntimeError,
+                is_available=lambda: False,
+                empty_cache=lambda: None,
+            )
+            pil = types.ModuleType("PIL")
+            pil.__path__ = []
+            pil_image = types.ModuleType("PIL.Image")
+            pil_image.open = lambda _: ImageFile()
+            diffusers = types.ModuleType("diffusers")
+            diffusers.__path__ = []
+            diffusers_utils = types.ModuleType("diffusers.utils")
+
+            def export_to_video(frames, path, fps):
+                Path(path).write_bytes(b"video")
+                calls["export"] = (frames, fps)
+
+            diffusers_utils.export_to_video = export_to_video
+            psutil = types.ModuleType("psutil")
+            psutil.virtual_memory = lambda: types.SimpleNamespace(
+                available=8 * 1024**3,
+                total=12 * 1024**3,
+            )
+            studio["_read_cgroup_memory"] = lambda: None
+            studio["_generate"].__globals__["_fit_image"] = (
+                lambda _image, width, height: types.SimpleNamespace(
+                    width=width,
+                    height=height,
+                )
+            )
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "torch": torch,
+                    "PIL": pil,
+                    "PIL.Image": pil_image,
+                    "diffusers": diffusers,
+                    "diffusers.utils": diffusers_utils,
+                    "psutil": psutil,
+                },
+            ):
+                with self.assertRaisesRegex(ValueError, "10 fixed steps"):
+                    studio["_generate"](
+                        None,
+                        "input.png",
+                        "unused",
+                        steps=25,
+                        model_key="ltx_2b_distilled",
+                    )
+                video_path = studio["_generate"](
+                    Pipeline(),
+                    "input.png",
+                    "camera pans across the scene",
+                    negative_prompt="blurry",
+                    width=320,
+                    height=320,
+                    frames=25,
+                    steps=10,
+                    fps=16,
+                    model_key="ltx_2b_distilled",
+                )
+
+            self.assertEqual(calls["prompt"], "camera pans across the scene")
+            self.assertEqual(calls["negative_prompt"], "blurry")
+            self.assertEqual(calls["num_inference_steps"], 10)
+            self.assertEqual(calls["frame_rate"], 16)
+            self.assertEqual(calls["export"], (["frame"], 16))
+            self.assertTrue(video_path.is_file())
 
     def test_svd_generation_uses_fixed_frames_without_prompt(self):
         with load_studio() as studio:
