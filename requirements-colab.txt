@@ -1,0 +1,11 @@
+accelerate
+bitsandbytes
+diffusers
+imageio
+imageio-ffmpeg
+ipywidgets
+pillow
+psutil
+sentencepiece
+transformers
+
