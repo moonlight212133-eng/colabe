@@ -625,8 +625,10 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
     if model_key not in MODEL_OPTIONS:
         raise ValueError(f"Unknown video model: {model_key}")
 
+    os.environ["USE_TF"] = "0"
     model_id = MODEL_OPTIONS[model_key]["model_id"]
     LOGGER.info("Checking runtime and importing model dependencies.")
+    LOGGER.info("Transformers TensorFlow integration disabled; this studio uses PyTorch.")
     torch_was_imported = "torch" in sys.modules
     try:
         if model_key == "svd_xt":

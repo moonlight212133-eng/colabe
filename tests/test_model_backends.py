@@ -201,6 +201,7 @@ class ModelBackendTests(unittest.TestCase):
                 def from_pretrained(model_id, **kwargs):
                     calls["model_id"] = model_id
                     calls["load_options"] = kwargs
+                    calls["use_tf"] = os.environ.get("USE_TF")
                     modeling_utils.safe_open(
                         "image_encoder.safetensors",
                         framework="pt",
@@ -348,6 +349,7 @@ class ModelBackendTests(unittest.TestCase):
                 calls["model_id"],
                 "stabilityai/stable-video-diffusion-img2vid-xt",
             )
+            self.assertEqual(calls["use_tf"], "0")
             self.assertEqual(calls["load_options"]["variant"], "fp16")
             self.assertTrue(calls["load_options"]["use_safetensors"])
             self.assertEqual(calls["load_options"]["device_map"], "cuda")
