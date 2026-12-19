@@ -218,6 +218,12 @@ class ModelBackendTests(unittest.TestCase):
                         "unet.safetensors",
                         device="cpu",
                     )
+                    calls["diffusers_state_dict"] = (
+                        diffusers_modeling_utils.load_state_dict(
+                            "unet.safetensors",
+                            disable_mmap=False,
+                        )
+                    )
                     return Pipeline()
 
             torch = types.ModuleType("torch")
@@ -240,8 +246,6 @@ class ModelBackendTests(unittest.TestCase):
             )
             torch.__version__ = "test"
             torch.version = types.SimpleNamespace(cuda="test")
-            diffusers = types.ModuleType("diffusers")
-            diffusers.StableVideoDiffusionPipeline = PipelineFactory
             psutil = types.ModuleType("psutil")
             psutil.virtual_memory = lambda: types.SimpleNamespace(
                 available=8 * 1024**3, total=12 * 1024**3
@@ -276,6 +280,10 @@ class ModelBackendTests(unittest.TestCase):
                 calls["original_load_file_called"] = True
                 return {}
 
+            def original_diffusers_load_state_dict(*args, **kwargs):
+                calls["original_diffusers_load_state_dict_called"] = True
+                return {}
+
             modeling_utils.safe_open = original_safe_open
             safetensors = types.ModuleType("safetensors")
             safetensors.__path__ = []
@@ -287,6 +295,26 @@ class ModelBackendTests(unittest.TestCase):
             transformers = types.ModuleType("transformers")
             transformers.__path__ = []
             transformers.modeling_utils = modeling_utils
+            diffusers = types.ModuleType("diffusers")
+            diffusers.__path__ = []
+            diffusers.StableVideoDiffusionPipeline = PipelineFactory
+            diffusers_models = types.ModuleType("diffusers.models")
+            diffusers_models.__path__ = []
+            diffusers_model_loading_utils = types.ModuleType(
+                "diffusers.models.model_loading_utils"
+            )
+            diffusers_modeling_utils = types.ModuleType(
+                "diffusers.models.modeling_utils"
+            )
+            diffusers_model_loading_utils.load_state_dict = (
+                original_diffusers_load_state_dict
+            )
+            diffusers_modeling_utils.load_state_dict = (
+                original_diffusers_load_state_dict
+            )
+            diffusers.models = diffusers_models
+            diffusers_models.model_loading_utils = diffusers_model_loading_utils
+            diffusers_models.modeling_utils = diffusers_modeling_utils
             studio["_load_pipeline"].__globals__["_get_hf_token"] = lambda: None
 
             with patch.dict(os.environ):
@@ -297,6 +325,11 @@ class ModelBackendTests(unittest.TestCase):
                     {
                         "torch": torch,
                         "diffusers": diffusers,
+                        "diffusers.models": diffusers_models,
+                        "diffusers.models.model_loading_utils": (
+                            diffusers_model_loading_utils
+                        ),
+                        "diffusers.models.modeling_utils": diffusers_modeling_utils,
                         "psutil": psutil,
                         "transformers": transformers,
                         "transformers.modeling_utils": modeling_utils,
@@ -319,12 +352,31 @@ class ModelBackendTests(unittest.TestCase):
             self.assertTrue(calls["load_options"]["use_safetensors"])
             self.assertEqual(calls["load_options"]["device_map"], "cuda")
             self.assertNotIn("max_memory", calls["load_options"])
-            self.assertEqual(safe_open_calls, ["pread", "pread", "pread"])
+            self.assertEqual(
+                safe_open_calls,
+                ["pread", "pread", "pread", "pread"],
+            )
             self.assertEqual(calls["state_dict"], {"weight": "weight"})
+            self.assertEqual(
+                calls["diffusers_state_dict"],
+                {"weight": "weight"},
+            )
             self.assertNotIn("original_load_file_called", calls)
+            self.assertNotIn(
+                "original_diffusers_load_state_dict_called",
+                calls,
+            )
             self.assertIs(modeling_utils.safe_open, original_safe_open)
             self.assertIs(safetensors_torch.safe_open, original_torch_safe_open)
             self.assertIs(safetensors_torch.load_file, original_load_file)
+            self.assertIs(
+                diffusers_model_loading_utils.load_state_dict,
+                original_diffusers_load_state_dict,
+            )
+            self.assertIs(
+                diffusers_modeling_utils.load_state_dict,
+                original_diffusers_load_state_dict,
+            )
             self.assertTrue(calls["forward_chunking"])
             self.assertTrue(calls["tiling"])
             self.assertTrue(calls["slicing"])

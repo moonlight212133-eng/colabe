@@ -80,17 +80,23 @@ def _get_hf_token() -> str | None:
 @contextmanager
 def _use_safetensors_pread() -> Iterator[None]:
     import safetensors.torch as safetensors_torch
-    import transformers.modeling_utils as modeling_utils
+    import transformers.modeling_utils as transformers_modeling_utils
+    import diffusers.models.model_loading_utils as diffusers_model_loading_utils
+    import diffusers.models.modeling_utils as diffusers_modeling_utils
 
-    original_modeling_safe_open = modeling_utils.safe_open
+    original_modeling_safe_open = transformers_modeling_utils.safe_open
     original_torch_safe_open = safetensors_torch.safe_open
     original_torch_load_file = safetensors_torch.load_file
+    original_diffusers_load_state_dict = diffusers_modeling_utils.load_state_dict
+    original_loading_utils_load_state_dict = (
+        diffusers_model_loading_utils.load_state_dict
+    )
 
     def safe_open_with_pread(*args: Any, **kwargs: Any) -> Any:
         kwargs["backend"] = "pread"
         return original_torch_safe_open(*args, **kwargs)
 
-    def load_file_with_pread(filename: str, device: str = "cpu") -> dict[str, Any]:
+    def load_file_with_pread(filename: str, device: Any = "cpu") -> dict[str, Any]:
         with original_torch_safe_open(
             filename,
             framework="pt",
@@ -99,15 +105,44 @@ def _use_safetensors_pread() -> Iterator[None]:
         ) as safe_file:
             return {key: safe_file.get_tensor(key) for key in safe_file.keys()}
 
-    modeling_utils.safe_open = safe_open_with_pread
+    def load_state_dict_with_pread(
+        checkpoint_file: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if (
+            isinstance(checkpoint_file, (str, os.PathLike))
+            and Path(checkpoint_file).suffix == ".safetensors"
+        ):
+            device = kwargs.get(
+                "map_location",
+                args[1] if len(args) > 1 else "cpu",
+            )
+            return load_file_with_pread(os.fspath(checkpoint_file), device)
+        return original_diffusers_load_state_dict(
+            checkpoint_file,
+            *args,
+            **kwargs,
+        )
+
+    transformers_modeling_utils.safe_open = safe_open_with_pread
     safetensors_torch.safe_open = safe_open_with_pread
     safetensors_torch.load_file = load_file_with_pread
+    diffusers_model_loading_utils.load_state_dict = load_state_dict_with_pread
+    diffusers_modeling_utils.load_state_dict = load_state_dict_with_pread
+    LOGGER.info(
+        "Using pread for safetensors and bypassing Diffusers' whole-file error fallback."
+    )
     try:
         yield
     finally:
-        modeling_utils.safe_open = original_modeling_safe_open
+        transformers_modeling_utils.safe_open = original_modeling_safe_open
         safetensors_torch.safe_open = original_torch_safe_open
         safetensors_torch.load_file = original_torch_load_file
+        diffusers_model_loading_utils.load_state_dict = (
+            original_loading_utils_load_state_dict
+        )
+        diffusers_modeling_utils.load_state_dict = original_diffusers_load_state_dict
 
 
 def _read_cgroup_memory() -> tuple[str, int, int | None] | None:
