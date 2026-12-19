@@ -7,8 +7,9 @@ import logging
 import os
 import shutil
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 MODEL_ID = "Lightricks/LTX-Video"
@@ -54,6 +55,23 @@ def _get_hf_token() -> str | None:
         return userdata.get("HF_TOKEN") or os.environ.get("HF_TOKEN")
     except userdata.SecretNotFoundError:
         return os.environ.get("HF_TOKEN")
+
+
+@contextmanager
+def _use_safetensors_pread() -> Iterator[None]:
+    import transformers.modeling_utils as modeling_utils
+
+    original_safe_open = modeling_utils.safe_open
+
+    def safe_open_with_pread(*args: Any, **kwargs: Any) -> Any:
+        kwargs["backend"] = "pread"
+        return original_safe_open(*args, **kwargs)
+
+    modeling_utils.safe_open = safe_open_with_pread
+    try:
+        yield
+    finally:
+        modeling_utils.safe_open = original_safe_open
 
 
 def _log_memory_usage(stage: str, torch: Any) -> None:
@@ -115,23 +133,24 @@ def _load_pipeline() -> Any:
     try:
         token = _get_hf_token()
         LOGGER.info(
-            "Loading 4-bit text encoder on CPU first to avoid a large GPU allocation."
+            "Loading 4-bit text encoder on CPU with pread to avoid large mmap allocations."
         )
-        text_encoder = T5EncoderModel.from_pretrained(
-            MODEL_ID,
-            subfolder="text_encoder",
-            quantization_config=BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=torch.float16,
-                bnb_4bit_use_double_quant=True,
-            ),
-            dtype=torch.float16,
-            device_map={"": "cpu"},
-            low_cpu_mem_usage=True,
-            offload_state_dict=True,
-            token=token,
-        )
+        with _use_safetensors_pread():
+            text_encoder = T5EncoderModel.from_pretrained(
+                MODEL_ID,
+                subfolder="text_encoder",
+                quantization_config=BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=torch.float16,
+                    bnb_4bit_use_double_quant=True,
+                ),
+                dtype=torch.float16,
+                device_map={"": "cpu"},
+                low_cpu_mem_usage=True,
+                offload_state_dict=True,
+                token=token,
+            )
         _log_memory_usage("after text encoder load", torch)
 
         LOGGER.info("Loading video pipeline with low-CPU-memory state-dict offloading.")
