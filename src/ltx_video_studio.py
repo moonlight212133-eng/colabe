@@ -160,7 +160,7 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
         token = _get_hf_token()
         if model_key == "svd_xt":
             LOGGER.info(
-                "Loading SVD-XT fp16 pipeline; reading the image encoder with pread."
+                "Loading SVD-XT fp16 pipeline; reading safetensors weights with pread."
             )
             with _use_safetensors_pread():
                 pipeline = StableVideoDiffusionPipeline.from_pretrained(
