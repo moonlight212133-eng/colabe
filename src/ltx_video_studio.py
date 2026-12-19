@@ -478,8 +478,6 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
             LOGGER.info("Model stage started: %s.", stage_name)
             pipeline.reset_device_map()
             pipeline.unet.enable_forward_chunking()
-            pipeline.vae.enable_tiling()
-            pipeline.vae.enable_slicing()
             pipeline.enable_model_cpu_offload()
         else:
             stage_name = "downloading and loading 4-bit LTX text encoder on CPU"

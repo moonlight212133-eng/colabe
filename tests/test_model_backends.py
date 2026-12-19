@@ -178,12 +178,6 @@ class ModelBackendTests(unittest.TestCase):
                 def enable_forward_chunking(self):
                     calls["forward_chunking"] = True
 
-                def enable_tiling(self):
-                    calls["tiling"] = True
-
-                def enable_slicing(self):
-                    calls["slicing"] = True
-
             class Pipeline:
                 image_encoder = ModelComponent()
                 unet = ModelComponent()
@@ -378,8 +372,8 @@ class ModelBackendTests(unittest.TestCase):
                 original_diffusers_load_state_dict,
             )
             self.assertTrue(calls["forward_chunking"])
-            self.assertTrue(calls["tiling"])
-            self.assertTrue(calls["slicing"])
+            self.assertNotIn("tiling", calls)
+            self.assertNotIn("slicing", calls)
             self.assertTrue(calls["device_map_reset"])
             self.assertEqual(calls["device_setup_order"], ["reset", "offload"])
             self.assertTrue(calls["cpu_offload"])
