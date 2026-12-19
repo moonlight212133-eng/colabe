@@ -6,6 +6,6 @@ imageio-ffmpeg
 ipywidgets
 pillow
 psutil
-sentencepiece
+sentencepiece==0.2.1
 transformers
 

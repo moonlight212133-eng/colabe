@@ -19,7 +19,10 @@ def _get_hf_token() -> str | None:
         from google.colab import userdata
     except ImportError:
         return os.environ.get("HF_TOKEN")
-    return userdata.get("HF_TOKEN", default="") or os.environ.get("HF_TOKEN")
+    try:
+        return userdata.get("HF_TOKEN") or os.environ.get("HF_TOKEN")
+    except userdata.SecretNotFoundError:
+        return os.environ.get("HF_TOKEN")
 
 
 def _fit_image(image: Any, width: int, height: int) -> Any:
