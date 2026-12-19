@@ -63,6 +63,12 @@ class ModelBackendTests(unittest.TestCase):
                 def from_pretrained(model_id, **kwargs):
                     calls["model_id"] = model_id
                     calls["load_options"] = kwargs
+                    modeling_utils.safe_open(
+                        "image_encoder.safetensors",
+                        framework="pt",
+                        device="cpu",
+                        backend="mmap",
+                    )
                     return Pipeline()
 
             torch = types.ModuleType("torch")
@@ -81,11 +87,25 @@ class ModelBackendTests(unittest.TestCase):
             psutil.virtual_memory = lambda: types.SimpleNamespace(
                 available=8 * 1024**3, total=16 * 1024**3
             )
+            modeling_utils = types.ModuleType("transformers.modeling_utils")
+            original_safe_open = lambda *args, **kwargs: calls.update(
+                safe_open_backend=kwargs["backend"]
+            )
+            modeling_utils.safe_open = original_safe_open
+            transformers = types.ModuleType("transformers")
+            transformers.__path__ = []
+            transformers.modeling_utils = modeling_utils
             studio["_load_pipeline"].__globals__["_get_hf_token"] = lambda: None
 
             with patch.dict(
                 sys.modules,
-                {"torch": torch, "diffusers": diffusers, "psutil": psutil},
+                {
+                    "torch": torch,
+                    "diffusers": diffusers,
+                    "psutil": psutil,
+                    "transformers": transformers,
+                    "transformers.modeling_utils": modeling_utils,
+                },
             ):
                 pipeline = studio["_load_pipeline"]("svd_xt")
 
@@ -96,6 +116,8 @@ class ModelBackendTests(unittest.TestCase):
             )
             self.assertEqual(calls["load_options"]["variant"], "fp16")
             self.assertTrue(calls["load_options"]["use_safetensors"])
+            self.assertEqual(calls["safe_open_backend"], "pread")
+            self.assertIs(modeling_utils.safe_open, original_safe_open)
             self.assertTrue(calls["forward_chunking"])
             self.assertTrue(calls["tiling"])
             self.assertTrue(calls["slicing"])

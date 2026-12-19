@@ -155,15 +155,18 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
     try:
         token = _get_hf_token()
         if model_key == "svd_xt":
-            LOGGER.info("Loading SVD-XT fp16 pipeline with low-VRAM settings.")
-            pipeline = StableVideoDiffusionPipeline.from_pretrained(
-                model_id,
-                torch_dtype=torch.float16,
-                variant="fp16",
-                use_safetensors=True,
-                low_cpu_mem_usage=True,
-                token=token,
+            LOGGER.info(
+                "Loading SVD-XT fp16 pipeline; reading the image encoder with pread."
             )
+            with _use_safetensors_pread():
+                pipeline = StableVideoDiffusionPipeline.from_pretrained(
+                    model_id,
+                    torch_dtype=torch.float16,
+                    variant="fp16",
+                    use_safetensors=True,
+                    low_cpu_mem_usage=True,
+                    token=token,
+                )
             pipeline.unet.enable_forward_chunking()
             pipeline.vae.enable_tiling()
             pipeline.vae.enable_slicing()
