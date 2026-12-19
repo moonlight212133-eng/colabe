@@ -114,7 +114,9 @@ def _load_pipeline() -> Any:
     _log_memory_usage("before model loading", torch)
     try:
         token = _get_hf_token()
-        LOGGER.info("Loading 4-bit text encoder directly onto the GPU.")
+        LOGGER.info(
+            "Loading 4-bit text encoder on CPU first to avoid a large GPU allocation."
+        )
         text_encoder = T5EncoderModel.from_pretrained(
             MODEL_ID,
             subfolder="text_encoder",
@@ -125,7 +127,7 @@ def _load_pipeline() -> Any:
                 bnb_4bit_use_double_quant=True,
             ),
             dtype=torch.float16,
-            device_map={"": torch.cuda.current_device()},
+            device_map={"": "cpu"},
             low_cpu_mem_usage=True,
             offload_state_dict=True,
             token=token,
