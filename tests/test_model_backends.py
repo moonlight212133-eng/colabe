@@ -76,7 +76,11 @@ class ModelBackendTests(unittest.TestCase):
                 available=int(10.19 * 1024**3),
                 total=int(12.67 * 1024**3),
             )
-            studio["_read_cgroup_memory"] = lambda: None
+            studio["_read_cgroup_memory"] = lambda: (
+                "cgroup v2",
+                int(0.39 * 1024**3),
+                None,
+            )
             with patch.dict(sys.modules, {"psutil": psutil}):
                 reserve = studio["MODEL_RAM_RESERVE_GIB"]["ltx_2b_distilled"]
                 studio["_check_ram_budget"]("LTX model load", reserve_gib=reserve)
@@ -133,6 +137,319 @@ class ModelBackendTests(unittest.TestCase):
             studio["launch"](save_to_drive=True)
 
             self.assertEqual(calls, [(True, "ltx_2b_distilled")])
+
+    def test_ltx_loader_builds_official_multiscale_pipeline(self):
+        with load_studio() as studio:
+            calls = {}
+            modules = {}
+
+            def register_module(name, package=False):
+                module = types.ModuleType(name)
+                if package:
+                    module.__path__ = []
+                modules[name] = module
+                parent_name, _, child_name = name.rpartition(".")
+                if parent_name in modules:
+                    setattr(modules[parent_name], child_name, module)
+                return module
+
+            for name in (
+                "ltx_video",
+                "ltx_video.models",
+                "ltx_video.models.autoencoders",
+                "ltx_video.models.transformers",
+                "ltx_video.pipelines",
+                "ltx_video.schedulers",
+            ):
+                register_module(name, package=True)
+
+            hub = register_module("huggingface_hub")
+            safetensors = register_module("safetensors")
+            transformers = register_module("transformers")
+            register_module("ltx_video.models.autoencoders.causal_video_autoencoder")
+            register_module("ltx_video.models.autoencoders.latent_upsampler")
+            register_module("ltx_video.models.transformers.symmetric_patchifier")
+            register_module("ltx_video.models.transformers.transformer3d")
+            register_module("ltx_video.pipelines.pipeline_ltx_video")
+            register_module("ltx_video.schedulers.rf")
+
+            hub.hf_hub_download = lambda repo_id, filename, token: (
+                calls.setdefault("downloads", []).append((repo_id, filename, token))
+                or f"/cache/{filename}"
+            )
+
+            class SafeFile:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+                def metadata(self):
+                    return {
+                        "config": '{"allowed_inference_steps": [1.0, 0.5]}'
+                    }
+
+            safetensors.safe_open = lambda *_args, **_kwargs: SafeFile()
+
+            class FakeDevice:
+                def __init__(self, value):
+                    if hasattr(value, "type"):
+                        self.type = value.type
+                    else:
+                        self.type = "cuda" if "cuda" in str(value) else "cpu"
+
+            class FakeTorchModule:
+                def __init__(self):
+                    pass
+
+                def __getattr__(self, name):
+                    raise AttributeError(name)
+
+                def parameters(self):
+                    model = self.__dict__.get("model")
+                    return model.parameters() if model else iter(())
+
+            class Component:
+                def __init__(self, name):
+                    self.name = name
+
+                def parameters(self):
+                    return iter(
+                        [
+                            types.SimpleNamespace(
+                                is_meta=False,
+                                device=types.SimpleNamespace(type="cuda"),
+                            )
+                        ]
+                    )
+
+                def to(self, device):
+                    calls.setdefault("component_devices", {})[self.name] = (
+                        device.type
+                    )
+                    return self
+
+            class FakeTorch:
+                float16 = "fp16"
+                nn = types.SimpleNamespace(Module=FakeTorchModule)
+                device = FakeDevice
+
+            torch = FakeTorch()
+
+            def component_factory(name):
+                class Factory:
+                    @staticmethod
+                    def from_pretrained(*args, **kwargs):
+                        calls[name] = (args, kwargs)
+                        return Component(name)
+
+                return Factory
+
+            transformers.BitsAndBytesConfig = lambda **kwargs: (
+                calls.setdefault("quantization_config", kwargs) or kwargs
+            )
+            transformers.T5EncoderModel = component_factory("text_encoder")
+            def load_tokenizer(*args, **kwargs):
+                calls["tokenizer"] = (args, kwargs)
+                return "tokenizer"
+
+            transformers.T5Tokenizer = types.SimpleNamespace(
+                from_pretrained=load_tokenizer
+            )
+            modules[
+                "ltx_video.models.autoencoders.causal_video_autoencoder"
+            ].CausalVideoAutoencoder = component_factory("vae")
+            modules[
+                "ltx_video.models.autoencoders.latent_upsampler"
+            ].LatentUpsampler = component_factory("latent_upsampler")
+            class Patchifier:
+                def __init__(self, patch_size):
+                    calls["patch_size"] = patch_size
+
+            modules[
+                "ltx_video.models.transformers.symmetric_patchifier"
+            ].SymmetricPatchifier = Patchifier
+            modules[
+                "ltx_video.models.transformers.transformer3d"
+            ].Transformer3DModel = component_factory("transformer")
+            modules["ltx_video.schedulers.rf"].RectifiedFlowScheduler = (
+                component_factory("scheduler")
+            )
+
+            class VideoPipeline:
+                def __init__(self, **kwargs):
+                    calls["pipeline_components"] = kwargs
+                    self.__dict__.update(kwargs)
+
+                def remove_all_hooks(self):
+                    calls["hooks_removed"] = True
+
+            class MultiScalePipeline:
+                def __init__(self, video_pipeline, latent_upsampler):
+                    self.video_pipeline = video_pipeline
+                    self.latent_upsampler = latent_upsampler
+
+            pipeline_module = modules[
+                "ltx_video.pipelines.pipeline_ltx_video"
+            ]
+            pipeline_module.LTXVideoPipeline = VideoPipeline
+            pipeline_module.LTXMultiScalePipeline = MultiScalePipeline
+
+            studio["_load_ltx_2b_distilled_pipeline"].__globals__[
+                "_use_safetensors_pread"
+            ] = contextlib.nullcontext
+
+            with patch.dict(sys.modules, modules):
+                pipeline = studio["_load_ltx_2b_distilled_pipeline"](
+                    "Lightricks/LTX-Video",
+                    "hf-token",
+                    torch,
+                )
+
+            self.assertEqual(
+                [filename for _, filename, _ in calls["downloads"]],
+                [
+                    "ltxv-2b-0.9.8-distilled.safetensors",
+                    "ltxv-spatial-upscaler-0.9.8.safetensors",
+                ],
+            )
+            self.assertEqual(
+                calls["text_encoder"][1]["device_map"],
+                {"": "cuda:0"},
+            )
+            self.assertTrue(calls["quantization_config"]["load_in_4bit"])
+            self.assertEqual(
+                calls["pipeline_components"]["allowed_inference_steps"],
+                [1.0, 0.5],
+            )
+            self.assertEqual(
+                pipeline.pipeline.video_pipeline.text_encoder.to(
+                    FakeDevice("cuda")
+                ).__class__.__name__,
+                "ResidentQuantizedTextEncoder",
+            )
+            with self.assertRaisesRegex(RuntimeError, "must remain on its load device"):
+                pipeline.pipeline.video_pipeline.text_encoder.to(FakeDevice("cpu"))
+            pipeline.remove_all_hooks()
+            self.assertTrue(calls["hooks_removed"])
+
+    def test_ltx_pipeline_prepares_conditioning_and_exports_rgb_frames(self):
+        import numpy as np
+
+        with load_studio() as studio:
+            calls = {}
+            modules = {}
+
+            def register_module(name, package=False):
+                module = types.ModuleType(name)
+                if package:
+                    module.__path__ = []
+                modules[name] = module
+                parent_name, _, child_name = name.rpartition(".")
+                if parent_name in modules:
+                    setattr(modules[parent_name], child_name, module)
+                return module
+
+            torch = register_module("torch", package=True)
+            torch_nn = register_module("torch.nn", package=True)
+            torch_functional = register_module("torch.nn.functional")
+            torch.nn = torch_nn
+            torch_nn.functional = torch_functional
+            torch_functional.pad = lambda tensor, padding: (
+                calls.setdefault("padding", padding) or tensor
+            )
+            ltx_video = register_module("ltx_video", package=True)
+            ltx_pipelines = register_module("ltx_video.pipelines", package=True)
+            pipeline_module = register_module(
+                "ltx_video.pipelines.pipeline_ltx_video"
+            )
+            ltx_utils = register_module("ltx_video.utils", package=True)
+            strategy_module = register_module(
+                "ltx_video.utils.skip_layer_strategy"
+            )
+            inference = register_module("ltx_video.inference")
+
+            class ConditioningItem:
+                def __init__(self, **kwargs):
+                    self.__dict__.update(kwargs)
+
+            class VideoTensor:
+                shape = (1, 3, 25, 256, 320)
+
+                def __getitem__(self, _key):
+                    return self
+
+                def permute(self, *_dimensions):
+                    return self
+
+                def float(self):
+                    return self
+
+                def cpu(self):
+                    return self
+
+                def numpy(self):
+                    return np.zeros((25, 256, 320, 3), dtype=np.float32)
+
+            class Pipeline:
+                def __call__(self, **kwargs):
+                    calls["pipeline_kwargs"] = kwargs
+                    return types.SimpleNamespace(images=VideoTensor())
+
+            pipeline_module.ConditioningItem = ConditioningItem
+            strategy_module.SkipLayerStrategy = types.SimpleNamespace(
+                AttentionValues="attention_values"
+            )
+            inference.calculate_padding = (
+                lambda source_height, source_width, target_height, target_width: (
+                    (target_width - source_width) // 2,
+                    (target_width - source_width) // 2,
+                    (target_height - source_height) // 2,
+                    (target_height - source_height) // 2,
+                )
+            )
+
+            def prepare_image(image, target_height, target_width):
+                calls["prepared_image"] = (image, target_height, target_width)
+                return "conditioning tensor"
+
+            inference.load_image_to_tensor_with_resize_and_crop = prepare_image
+            torch.__path__ = []
+            modules["ltx_video"] = ltx_video
+            modules["ltx_video.pipelines"] = ltx_pipelines
+            modules["ltx_video.utils"] = ltx_utils
+            wrapper = studio["_LTX2BDistilledPipeline"](
+                Pipeline(),
+                types.SimpleNamespace(type="cuda"),
+            )
+
+            with patch.dict(sys.modules, modules):
+                output = wrapper(
+                    image="input image",
+                    prompt="slow camera pan",
+                    negative_prompt="unused",
+                    width=320,
+                    height=256,
+                    num_frames=25,
+                    num_inference_steps=10,
+                    generator="generator",
+                    frame_rate=12,
+                )
+
+            self.assertEqual(len(output.frames[0]), 25)
+            self.assertEqual(output.frames[0][0].size, (320, 256))
+            self.assertEqual(
+                calls["prepared_image"],
+                ("input image", 256, 320),
+            )
+            self.assertEqual(calls["padding"], (0, 0, 0, 0))
+            self.assertEqual(calls["pipeline_kwargs"]["frame_rate"], 12)
+            self.assertEqual(calls["pipeline_kwargs"]["num_frames"], 25)
+            self.assertEqual(
+                calls["pipeline_kwargs"]["skip_layer_strategy"],
+                "attention_values",
+            )
 
     @unittest.skipUnless(UI_DEPENDENCIES_AVAILABLE, "UI dependencies are unavailable")
     def test_studio_preloads_image_and_switches_model_from_settings(self):
