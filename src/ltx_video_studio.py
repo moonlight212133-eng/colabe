@@ -27,6 +27,9 @@ MODEL_OPTIONS = {
     },
 }
 DEFAULT_MODEL_KEY = "svd_xt"
+MAX_RAM_GIB = 12
+MODEL_RAM_RESERVE_GIB = {"svd_xt": 6, "ltx": 10}
+INFERENCE_RAM_RESERVE_GIB = 1
 SVD_WIDTH = 1024
 SVD_HEIGHT = 576
 SVD_FRAMES = 25
@@ -95,27 +98,7 @@ def _use_safetensors_pread() -> Iterator[None]:
         safetensors_torch.safe_open = original_torch_safe_open
 
 
-def _log_memory_usage(stage: str, torch: Any) -> None:
-    import psutil
-
-    memory = psutil.virtual_memory()
-    LOGGER.info(
-        "RAM %s: host available %.2f/%.2f GiB.",
-        stage,
-        memory.available / 1024**3,
-        memory.total / 1024**3,
-    )
-    try:
-        process_memory = psutil.Process().memory_info()
-    except psutil.Error as error:
-        LOGGER.warning("Could not read process memory usage: %s", error)
-    else:
-        LOGGER.info(
-            "RAM %s: process RSS %.2f GiB; virtual memory %.2f GiB.",
-            stage,
-            process_memory.rss / 1024**3,
-            process_memory.vms / 1024**3,
-        )
+def _read_cgroup_memory() -> tuple[str, int, int | None] | None:
     cgroup_files = (
         (
             Path("/sys/fs/cgroup/memory.current"),
@@ -141,8 +124,71 @@ def _log_memory_usage(stage: str, torch: Any) -> None:
                 cgroup_name,
                 error,
             )
-            break
-        if limit_bytes is None or limit_bytes >= 1 << 60:
+            return None
+        if limit_bytes is not None and limit_bytes >= 1 << 60:
+            limit_bytes = None
+        return cgroup_name, usage_bytes, limit_bytes
+    return None
+
+
+def _check_ram_budget(stage: str, reserve_gib: float = 0) -> None:
+    import psutil
+
+    memory = psutil.virtual_memory()
+    usage_bytes = memory.total - memory.available
+    limit_bytes = MAX_RAM_GIB * 1024**3
+    source = "host RAM"
+    cgroup_memory = _read_cgroup_memory()
+    if cgroup_memory is not None:
+        source, usage_bytes, cgroup_limit = cgroup_memory
+        if cgroup_limit is not None:
+            limit_bytes = min(limit_bytes, cgroup_limit)
+
+    projected_bytes = usage_bytes + int(reserve_gib * 1024**3)
+    LOGGER.info(
+        "RAM budget %s: %s usage %.2f GiB + %.2f GiB reserved = %.2f GiB / %.2f GiB limit.",
+        stage,
+        source,
+        usage_bytes / 1024**3,
+        reserve_gib,
+        projected_bytes / 1024**3,
+        limit_bytes / 1024**3,
+    )
+    if projected_bytes > limit_bytes:
+        raise MemoryError(
+            f"RAM budget exceeded before {stage}: projected usage "
+            f"{projected_bytes / 1024**3:.2f} GiB exceeds the "
+            f"{limit_bytes / 1024**3:.2f} GiB limit."
+        )
+
+
+def _log_memory_usage(stage: str, torch: Any) -> None:
+    import psutil
+
+    memory = psutil.virtual_memory()
+    LOGGER.info(
+        "RAM %s: host available %.2f/%.2f GiB.",
+        stage,
+        memory.available / 1024**3,
+        memory.total / 1024**3,
+    )
+    try:
+        process_memory = psutil.Process().memory_info()
+    except psutil.Error as error:
+        LOGGER.warning("Could not read process memory usage: %s", error)
+    else:
+        LOGGER.info(
+            "RAM %s: process RSS %.2f GiB; virtual memory %.2f GiB.",
+            stage,
+            process_memory.rss / 1024**3,
+            process_memory.vms / 1024**3,
+        )
+    cgroup_memory = _read_cgroup_memory()
+    if cgroup_memory is None:
+        LOGGER.info("RAM %s: container memory limit is not exposed.", stage)
+    else:
+        cgroup_name, usage_bytes, limit_bytes = cgroup_memory
+        if limit_bytes is None:
             LOGGER.info(
                 "RAM %s: %s usage %.2f GiB; no finite container limit reported.",
                 stage,
@@ -158,9 +204,6 @@ def _log_memory_usage(stage: str, torch: Any) -> None:
                 limit_bytes / 1024**3,
                 max(0, limit_bytes - usage_bytes) / 1024**3,
             )
-        break
-    else:
-        LOGGER.info("RAM %s: container memory limit is not exposed.", stage)
 
     if torch.cuda.is_available():
         try:
@@ -181,6 +224,46 @@ def _log_memory_usage(stage: str, torch: Any) -> None:
             )
         except RuntimeError as error:
             LOGGER.warning("Could not read CUDA memory usage: %s", error)
+
+
+def _validate_loaded_components(
+    pipeline: Any,
+    component_names: tuple[str, ...],
+    expected_device: str | None = None,
+) -> None:
+    for name in component_names:
+        component = getattr(pipeline, name, None)
+        parameters = getattr(component, "parameters", None)
+        if not callable(parameters):
+            raise RuntimeError(
+                f"Model component '{name}' is missing loaded weights."
+            )
+        parameter_count = 0
+        meta_parameter_count = 0
+        devices = set()
+        for parameter in parameters():
+            parameter_count += 1
+            if parameter.is_meta:
+                meta_parameter_count += 1
+            else:
+                devices.add(parameter.device.type)
+        if parameter_count == 0 or meta_parameter_count:
+            raise RuntimeError(
+                f"Model component '{name}' has no parameters or "
+                f"{meta_parameter_count} unloaded meta parameters."
+            )
+        if expected_device is not None and devices != {expected_device}:
+            raise RuntimeError(
+                f"Model component '{name}' is on {sorted(devices)}, "
+                f"expected only {expected_device}."
+            )
+        LOGGER.info(
+            "Model component verified: %s (%s), parameters=%s, device=%s.",
+            name,
+            type(component).__name__,
+            parameter_count,
+            sorted(devices),
+        )
 
 
 def _log_runtime_versions(torch: Any) -> None:
@@ -295,9 +378,18 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
     )
     _log_memory_usage("before model loading", torch)
     torch.cuda.reset_peak_memory_stats()
-    stage_name = "resolving model credentials"
+    stage_name = "checking RAM budget before model loading"
     stage_started = time.perf_counter()
     try:
+        LOGGER.info("Model stage started: %s.", stage_name)
+        _check_ram_budget(stage_name, MODEL_RAM_RESERVE_GIB[model_key])
+        LOGGER.info(
+            "Model stage completed: %s (%.1f sec).",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
+        stage_name = "resolving model credentials"
+        stage_started = time.perf_counter()
         LOGGER.info("Model stage started: %s.", stage_name)
         token = _get_hf_token()
         LOGGER.info(
@@ -322,6 +414,11 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
                     device_map="cuda",
                     token=token,
                 )
+            _validate_loaded_components(
+                pipeline,
+                ("image_encoder", "unet", "vae"),
+                expected_device="cuda",
+            )
             LOGGER.info(
                 "Model stage completed: %s (%.1f sec).",
                 stage_name,
@@ -400,6 +497,7 @@ def _load_pipeline(model_key: str = DEFAULT_MODEL_KEY) -> Any:
         LOGGER.info("Model stage started: %s.", stage_name)
         collected_objects = gc.collect()
         LOGGER.info("Garbage collector released %s objects.", collected_objects)
+        _check_ram_budget("after model loading")
         _log_memory_usage("after pipeline load", torch)
         torch.cuda.empty_cache()
         _log_memory_usage("after CPU offload", torch)
@@ -466,10 +564,19 @@ def _generate(
     output_dir = Path("/content") if Path("/content").is_dir() else Path("outputs")
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f"video_{time.time_ns()}.mp4"
-    stage_name = "opening and preparing the input image"
+    stage_name = "checking RAM budget before video generation"
     stage_started = time.perf_counter()
 
     try:
+        LOGGER.info("Generation stage started: %s.", stage_name)
+        _check_ram_budget(stage_name, INFERENCE_RAM_RESERVE_GIB)
+        LOGGER.info(
+            "Generation stage completed: %s (%.1f sec).",
+            stage_name,
+            time.perf_counter() - stage_started,
+        )
+        stage_name = "opening and preparing the input image"
+        stage_started = time.perf_counter()
         LOGGER.info("Generation stage started: %s.", stage_name)
         with Image.open(image_path) as source_image:
             image = _fit_image(source_image, width, height)

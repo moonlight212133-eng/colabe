@@ -36,6 +36,46 @@ def load_studio():
 
 
 class ModelBackendTests(unittest.TestCase):
+    def test_ram_budget_reserves_headroom_and_rejects_over_limit(self):
+        with load_studio() as studio:
+            psutil = types.ModuleType("psutil")
+            psutil.virtual_memory = lambda: types.SimpleNamespace(
+                available=8 * 1024**3,
+                total=12 * 1024**3,
+            )
+            studio["_read_cgroup_memory"] = lambda: None
+            with patch.dict(sys.modules, {"psutil": psutil}):
+                studio["_check_ram_budget"]("model load", reserve_gib=6)
+                psutil.virtual_memory = lambda: types.SimpleNamespace(
+                    available=1 * 1024**3,
+                    total=12 * 1024**3,
+                )
+                with self.assertRaisesRegex(MemoryError, "12.00 GiB limit"):
+                    studio["_check_ram_budget"]("model load", reserve_gib=2)
+
+    def test_loaded_model_validation_rejects_meta_weights(self):
+        with load_studio() as studio:
+            component = types.SimpleNamespace(
+                parameters=lambda: iter(
+                    [
+                        types.SimpleNamespace(
+                            is_meta=False,
+                            device=types.SimpleNamespace(type="cuda"),
+                        ),
+                        types.SimpleNamespace(
+                            is_meta=True,
+                            device=types.SimpleNamespace(type="meta"),
+                        )
+                    ]
+                )
+            )
+            with self.assertRaisesRegex(RuntimeError, "unloaded meta parameters"):
+                studio["_validate_loaded_components"](
+                    types.SimpleNamespace(unet=component),
+                    ("unet",),
+                    expected_device="cuda",
+                )
+
     def test_svd_xt_is_default_and_has_no_prompt_support(self):
         with load_studio() as studio:
             self.assertEqual(studio["DEFAULT_MODEL_KEY"], "svd_xt")
@@ -109,6 +149,16 @@ class ModelBackendTests(unittest.TestCase):
             calls = {}
 
             class ModelComponent:
+                def parameters(self):
+                    return iter(
+                        [
+                            types.SimpleNamespace(
+                                is_meta=False,
+                                device=types.SimpleNamespace(type="cuda"),
+                            )
+                        ]
+                    )
+
                 def enable_forward_chunking(self):
                     calls["forward_chunking"] = True
 
@@ -119,6 +169,7 @@ class ModelBackendTests(unittest.TestCase):
                     calls["slicing"] = True
 
             class Pipeline:
+                image_encoder = ModelComponent()
                 unet = ModelComponent()
                 vae = ModelComponent()
 
@@ -173,7 +224,7 @@ class ModelBackendTests(unittest.TestCase):
             diffusers.StableVideoDiffusionPipeline = PipelineFactory
             psutil = types.ModuleType("psutil")
             psutil.virtual_memory = lambda: types.SimpleNamespace(
-                available=8 * 1024**3, total=16 * 1024**3
+                available=8 * 1024**3, total=12 * 1024**3
             )
             psutil.Process = lambda: types.SimpleNamespace(
                 memory_info=lambda: types.SimpleNamespace(
@@ -283,6 +334,12 @@ class ModelBackendTests(unittest.TestCase):
                 calls["export"] = (frames, fps)
 
             diffusers_utils.export_to_video = export_to_video
+            psutil = types.ModuleType("psutil")
+            psutil.virtual_memory = lambda: types.SimpleNamespace(
+                available=8 * 1024**3,
+                total=12 * 1024**3,
+            )
+            studio["_read_cgroup_memory"] = lambda: None
             studio["_generate"].__globals__["_fit_image"] = (
                 lambda _image, width, height: types.SimpleNamespace(
                     width=width,
@@ -298,6 +355,7 @@ class ModelBackendTests(unittest.TestCase):
                     "PIL.Image": pil_image,
                     "diffusers": diffusers,
                     "diffusers.utils": diffusers_utils,
+                    "psutil": psutil,
                 },
             ):
                 video_path = studio["_generate"](
